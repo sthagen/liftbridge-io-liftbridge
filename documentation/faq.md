@@ -5,24 +5,24 @@ title: Frequently Asked Questions
 
 ## What is Liftbridge?
 
-Liftbridge is a server that implements a durable, replicated, and scalable
-message log. Clients create streams which are partitioned for horizontal
-scalability and replicated for high availability. Streams record messages to a
-durable write-ahead log.
+Liftbridge is an open source streaming and pipeline engine. Clients publish to
+streams, which are partitioned for horizontal scalability, replicated for high
+availability, and recorded to a durable write-ahead log. Native pipelines and
+connectors that move streams to other systems (lakehouses, object storage,
+databases, analytics engines) are in development, all open source and free
+(see the [roadmap](./roadmap.md)).
 
-Liftbridge is implemented on top of [NATS](https://nats.io), a lightweight,
-high-performance pub/sub messaging system. This means it can be added to an
-existing NATS deployment to provide message durability with no code changes. If
-you are not already using NATS or not familiar with it, Liftbridge can be
-deployed with NATS as an implementation detail.
+Internally, Liftbridge uses [NATS](https://nats.io) for cluster communication,
+and can run it embedded in the process, so a deployment has nothing else to
+run.
 
 ## Why was it created?
 
-The vision for Liftbridge is to provide a "Kafka-lite" solution
+Liftbridge was created by Tyler Treat to provide a "Kafka-lite" solution
 designed with the [Go](https://go.dev) community first in mind. Unlike Kafka,
 which is built on the JVM and whose canonical client library is Java (or the
 C-based librdkafka), Liftbridge and its canonical client,
-[go-liftbridge](https://github.com/liftbridge-io/go-liftbridge), are
+[Go client](https://github.com/liftbridge-io/liftbridge/tree/master/client), are
 implemented in Go. The ultimate goal of Liftbridge is to provide a lightweight
 message-streaming solution with a focus on simplicity and usability.
 
@@ -38,11 +38,7 @@ Liftbridge has several mechanisms for horizontal scaling of message consumption.
 Brokers can be added to the cluster and additional streams can be created which
 are then distributed among the cluster. In effect, this splits out message
 routing from storage and consumption, which allows Liftbridge to scale
-independently and eschew subject partitioning.
-
-Streams can also join a load-balance group, which effectively load balances a
-NATS subject among the streams in the group without affecting delivery to
-other streams.
+independently.
 
 Additionally, streams can be partitioned, allowing messages to be divided up
 among the brokers in a cluster. In fact, all streams are partitioned with the

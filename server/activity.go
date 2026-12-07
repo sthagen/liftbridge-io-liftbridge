@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/raft"
-	client "github.com/liftbridge-io/liftbridge-api/v2/go"
+	client "github.com/liftbridge-io/liftbridge/client/v3/api"
 	"github.com/pkg/errors"
 	"google.golang.org/grpc/codes"
 	pb "google.golang.org/protobuf/proto"
@@ -103,6 +103,8 @@ func (a *activityManager) dispatch() {
 		select {
 		case <-a.leadershipLostCh:
 			return
+		case <-a.shutdownCh:
+			return
 		default:
 		}
 
@@ -120,6 +122,12 @@ func (a *activityManager) dispatch() {
 		}
 		log := new(raft.Log)
 		if err := raftNode.store.GetLog(index, log); err != nil {
+			// The Raft store is closed on shutdown, possibly while this runs.
+			select {
+			case <-a.shutdownCh:
+				return
+			default:
+			}
 			panic(err)
 		}
 		if log.Type != raft.LogCommand {
@@ -229,11 +237,11 @@ func (a *activityManager) createActivityStream() error {
 	status := a.metadata.CreateStream(context.Background(), &proto.CreateStreamOp{
 		Stream: &proto.Stream{
 			Name:    activityStream,
-			Subject: a.getActivityStreamSubject(),
+			Subject: a.storedSubject(activityStream),
 			Partitions: []*proto.Partition{
 				{
 					Stream:            activityStream,
-					Subject:           a.getActivityStreamSubject(),
+					Subject:           a.storedSubject(activityStream),
 					ReplicationFactor: -1,
 					Id:                0,
 				},
@@ -260,7 +268,7 @@ func (a *activityManager) publishActivityEvent(event *client.ActivityStreamEvent
 	ctx, cancel := context.WithTimeout(context.Background(), a.config.ActivityStream.PublishTimeout)
 	defer cancel()
 
-	_, err = a.api.Publish(ctx, &client.PublishRequest{
+	_, err = a.api.publishInternal(ctx, &client.PublishRequest{
 		Value:     data,
 		Stream:    activityStream,
 		AckPolicy: a.config.ActivityStream.PublishAckPolicy,

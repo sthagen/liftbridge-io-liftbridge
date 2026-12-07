@@ -14,7 +14,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	client "github.com/liftbridge-io/liftbridge-api/v2/go"
+	client "github.com/liftbridge-io/liftbridge/client/v3/api"
 	"github.com/liftbridge-io/liftbridge/server/encryption"
 	proto "github.com/liftbridge-io/liftbridge/server/protocol"
 )
@@ -32,6 +32,60 @@ type apiServer struct {
 	*Server
 }
 
+const (
+	// leaderInterestWait bounds how long a publish waits for this node's NATS
+	// server to learn of a new partition leader's subscription.
+	leaderInterestWait = 250 * time.Millisecond
+	// leaderInterestWindow is how long after a partition leader change
+	// publishes may wait for it.
+	leaderInterestWindow = 5 * time.Second
+)
+
+// waitForLeaderInterest waits briefly until this node's NATS server knows a
+// subscriber for a stream partition's subject. NATS delivers only to known
+// interest, and over routes a new partition leader's subscription reaches the
+// other nodes a moment after it subscribes: a publish in that window would be
+// dropped. So right after a leader change (leaderInterestWindow), a publish
+// waits up to leaderInterestWait, or the context's deadline, for it. If the
+// subscription doesn't arrive, the partition isn't waited for again until its
+// next leader change, and the publish goes ahead as it would have before (a
+// leader that's gone is handled by failover; publishes with acks time out).
+// Publishes to a partition that has interest, or whose leader didn't change
+// recently, never wait.
+func (a *apiServer) waitForLeaderInterest(ctx context.Context, stream string, partition int32, subject string) {
+	acc := a.natsAccount
+	if acc == nil || acc.SubscriptionInterest(subject) {
+		return
+	}
+	p := a.metadata.GetPartition(stream, partition)
+	if p == nil {
+		return
+	}
+	leader, epoch := p.GetLeader()
+	if leader == "" || p.interestWaitFailed.Load() == epoch+1 ||
+		time.Since(time.Unix(0, p.leaderChangedAt.Load())) > leaderInterestWindow {
+		return
+	}
+	deadline := time.Now().Add(leaderInterestWait)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	for wait := time.Millisecond; time.Now().Before(deadline); wait *= 2 {
+		if remaining := time.Until(deadline); wait > remaining {
+			wait = remaining
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		if acc.SubscriptionInterest(subject) {
+			return
+		}
+	}
+	p.interestWaitFailed.Store(epoch + 1)
+}
+
 // enforce authorization policy per action/subject/object
 func (a *apiServer) enforcePolicy(subject, object, action string) (bool, error) {
 
@@ -42,9 +96,8 @@ func (a *apiServer) enforcePolicy(subject, object, action string) (bool, error) 
 	return a.authzEnforcer.enforcer.Enforce(subject, object, action)
 }
 
-// CreateStream creates a new stream attached to a NATS subject. It returns an
-// AlreadyExists status code if a stream with the given subject and name
-// already exists.
+// CreateStream creates a new stream. It returns an AlreadyExists status code if
+// a stream with the given name already exists.
 func (a *apiServer) CreateStream(ctx context.Context, req *client.CreateStreamRequest) (
 	*client.CreateStreamResponse, error) {
 
@@ -55,16 +108,12 @@ func (a *apiServer) CreateStream(ctx context.Context, req *client.CreateStreamRe
 	if req.Partitions == 0 {
 		req.Partitions = 1
 	}
-	a.logger.Debugf("api: CreateStream [name=%s, subject=%s, partitions=%d, replicationFactor=%d]",
-		req.Name, req.Subject, req.Partitions, req.ReplicationFactor)
+	a.logger.Debugf("api: CreateStream [name=%s, partitions=%d, replicationFactor=%d]",
+		req.Name, req.Partitions, req.ReplicationFactor)
 
-	if req.Name == "" {
-		a.logger.Errorf("api: Failed to create stream: name cannot be empty")
-		return nil, status.Error(codes.InvalidArgument, "Name cannot be empty")
-	}
-	if req.Subject == "" || !isValidSubject(req.Subject) {
-		a.logger.Errorf("api: Failed to create stream: subject is invalid")
-		return nil, status.Error(codes.InvalidArgument, "Subject is invalid")
+	if err := validateStreamName(req.Name); err != nil {
+		a.logger.Errorf("api: Failed to create stream: %v", err)
+		return nil, status.Error(codes.InvalidArgument, "Invalid stream name: "+err.Error())
 	}
 	if isReservedStream(req.Name) {
 		a.logger.Errorf("api: Failed to create stream: stream is reserved")
@@ -74,9 +123,8 @@ func (a *apiServer) CreateStream(ctx context.Context, req *client.CreateStreamRe
 	partitions := make([]*proto.Partition, req.Partitions)
 	for i := int32(0); i < req.Partitions; i++ {
 		partitions[i] = &proto.Partition{
-			Subject:           req.Subject,
+			Subject:           a.storedSubject(req.Name),
 			Stream:            req.Name,
-			Group:             req.Group,
 			ReplicationFactor: req.ReplicationFactor,
 			Id:                i,
 		}
@@ -84,7 +132,7 @@ func (a *apiServer) CreateStream(ctx context.Context, req *client.CreateStreamRe
 
 	stream := &proto.Stream{
 		Name:       req.Name,
-		Subject:    req.Subject,
+		Subject:    a.storedSubject(req.Name),
 		Partitions: partitions,
 		Config:     getStreamConfig(req),
 	}
@@ -156,6 +204,11 @@ func (a *apiServer) PauseStream(ctx context.Context, req *client.PauseStreamRequ
 		return nil, err
 	}
 
+	if isReservedStream(req.Name) {
+		a.logger.Errorf("api: Failed to pause stream: stream is reserved")
+		return nil, status.Error(codes.InvalidArgument, "Stream is reserved")
+	}
+
 	if len(req.Partitions) == 0 {
 		stream := a.metadata.GetStream(req.Name)
 		if stream == nil {
@@ -194,6 +247,11 @@ func (a *apiServer) SetStreamReadonly(ctx context.Context, req *client.SetStream
 		return nil, err
 	}
 
+	if isReservedStream(req.Name) {
+		a.logger.Errorf("api: Failed to set stream readonly flag: stream is reserved")
+		return nil, status.Error(codes.InvalidArgument, "Stream is reserved")
+	}
+
 	if len(req.Partitions) == 0 {
 		stream := a.metadata.GetStream(req.Name)
 		if stream == nil {
@@ -223,17 +281,20 @@ func (a *apiServer) SetStreamReadonly(ctx context.Context, req *client.SetStream
 // subscribed to a given partition at a time. Use the request context to close
 // the subscription.
 func (a *apiServer) Subscribe(req *client.SubscribeRequest, out client.API_SubscribeServer) error {
+	// Authorize before SubscribeInternal: subscribing has side effects (a
+	// group subscription replaces the partition's current group member, and
+	// Resume resumes a paused stream).
+	if e := a.ensureSubscribePermission(out.Context(), req); e != nil {
+		a.logger.Errorf("api: Failed to authorize call on resource: %v", e)
+		return e
+	}
+
 	sub, err := a.SubscribeInternal(out.Context(), req)
 	if err != nil {
 		return err
 	}
 	defer sub.Close()
 
-	e := a.ensureAuthorizationPermission(out.Context(), req.Stream, "Subscribe")
-	if e != nil {
-		a.logger.Errorf("api: Failed to authorize call on resource: %v", e)
-		return e
-	}
 	// Send an empty message which signals the subscription was successfully
 	// created.
 	if err := out.Send(&client.Message{}); err != nil {
@@ -376,17 +437,28 @@ func (a *apiServer) Publish(ctx context.Context, req *client.PublishRequest) (
 	// TODO: Deprecate in favor of PublishAsync and log a warning.
 	a.logger.Debugf("api: Publish [stream=%s, partition=%d]", req.Stream, req.Partition)
 
-	subject, e := a.getPublishSubject(req)
-
-	if e != nil {
+	// Authorize before anything else, like every other handler.
+	if err := a.ensureAuthorizationPermission(ctx, req.Stream, "Publish"); err != nil {
+		a.logger.Errorf("api: Failed to authorize call on resource: %v", err)
+		return nil, err
+	}
+	if e := ensureNotReservedStream(req.Stream); e != nil {
 		a.logger.Errorf("api: Failed to publish message: %v", e.Message)
 		return nil, convertPublishAsyncError(e)
 	}
+	return a.publishInternal(ctx, req)
+}
 
-	err := a.ensureAuthorizationPermission(ctx, req.Stream, "Publish")
-	if err != nil {
-		a.logger.Errorf("api: Failed to authorize call on resource: %v", err)
-		return nil, err
+// publishInternal publishes a message to a stream without client
+// authorization or the reserved-stream check. The server uses it for its own
+// streams (cursors, activity); client requests go through Publish.
+func (a *apiServer) publishInternal(ctx context.Context, req *client.PublishRequest) (
+	*client.PublishResponse, error) {
+
+	subject, e := a.getPublishSubject(req)
+	if e != nil {
+		a.logger.Errorf("api: Failed to publish message: %v", e.Message)
+		return nil, convertPublishAsyncError(e)
 	}
 
 	if e := a.ensurePublishPreconditions(req); e != nil {
@@ -398,26 +470,13 @@ func (a *apiServer) Publish(ctx context.Context, req *client.PublishRequest) (
 		return nil, err
 	}
 
-	if req.AckInbox == "" {
-		req.AckInbox = a.getAckInbox()
-	}
-
 	var (
-		msg = &client.Message{
-			Key:           req.Key,
-			Value:         req.Value,
-			Stream:        req.Stream,
-			Subject:       subject,
-			Headers:       req.Headers,
-			AckInbox:      req.AckInbox,
-			CorrelationId: req.CorrelationId,
-			AckPolicy:     req.AckPolicy,
-			Offset:        req.ExpectedOffset,
-		}
-		resp = new(client.PublishResponse)
+		ackInbox = a.getAckInbox()
+		msg      = newPublishedMessage(req, ackInbox)
+		resp     = new(client.PublishResponse)
 	)
 
-	ack, err := a.publish(ctx, subject, req.AckInbox, req.AckPolicy, msg)
+	ack, err := a.publish(ctx, subject, ackInbox, req.AckPolicy, msg)
 	if err != nil {
 		a.logger.Errorf("api: Failed to publish message: %v", err)
 		return nil, err
@@ -451,47 +510,6 @@ func (a *apiServer) PublishAsync(stream client.API_PublishAsyncServer) error {
 	return nil
 }
 
-// Publish a Liftbridge message to a NATS subject. If the AckPolicy is not NONE
-// and a deadline is provided, this will synchronously block until the first
-// ack is received. If an ack is not received in time, a DeadlineExceeded
-// status code is returned.
-func (a *apiServer) PublishToSubject(ctx context.Context, req *client.PublishToSubjectRequest) (
-	*client.PublishToSubjectResponse, error) {
-	a.logger.Debugf("api: PublishToSubject [subject=%s]", req.Subject)
-
-	if req.AckInbox == "" {
-		req.AckInbox = a.getAckInbox()
-	}
-
-	e := a.ensureAuthorizationPermission(ctx, req.Subject, "PublishToSubject")
-	if e != nil {
-		a.logger.Errorf("api: Failed to authorize call on resource: %v", e)
-		return nil, e
-	}
-
-	var (
-		msg = &client.Message{
-			Key:           req.Key,
-			Value:         req.Value,
-			Subject:       req.Subject,
-			Headers:       req.Headers,
-			AckInbox:      req.AckInbox,
-			CorrelationId: req.CorrelationId,
-			AckPolicy:     req.AckPolicy,
-		}
-		resp = new(client.PublishToSubjectResponse)
-	)
-
-	ack, err := a.publish(ctx, req.Subject, req.AckInbox, req.AckPolicy, msg)
-	if err != nil {
-		a.logger.Errorf("api: Failed to publish message: %v", err)
-		return nil, err
-	}
-
-	resp.Ack = ack
-	return resp, nil
-}
-
 // SetCursor stores a cursor position for a particular stream partition which
 // is uniquely identified by an opaque string.
 //
@@ -510,6 +528,9 @@ func (a *apiServer) SetCursor(ctx context.Context, req *client.SetCursorRequest)
 	}
 
 	e := a.ensureAuthorizationPermission(ctx, req.Stream, "SetCursor")
+	if e == nil {
+		e = a.ensureCursorGroupPermission(ctx, req.CursorId)
+	}
 	if e != nil {
 		a.logger.Errorf("api: Failed to authorize call on resource: %v", e)
 		return nil, e
@@ -538,6 +559,9 @@ func (a *apiServer) FetchCursor(ctx context.Context, req *client.FetchCursorRequ
 	}
 
 	e := a.ensureAuthorizationPermission(ctx, req.Stream, "FetchCursor")
+	if e == nil {
+		e = a.ensureCursorGroupPermission(ctx, req.CursorId)
+	}
 	if e != nil {
 		a.logger.Errorf("api: Failed to authorize call on resource: %v", e)
 		return nil, e
@@ -571,6 +595,20 @@ func (a *apiServer) JoinConsumerGroup(ctx context.Context, req *client.JoinConsu
 	if len(req.Streams) == 0 {
 		a.logger.Errorf("api: Failed to join consumer group: streams cannot be empty")
 		return nil, status.Error(codes.InvalidArgument, "No streams provided")
+	}
+
+	// Members are only assigned partitions of the streams they list, so a
+	// member must be able to read every one of them.
+	e := a.ensureGroupPermission(ctx, req.GroupId)
+	for _, stream := range req.Streams {
+		if e != nil {
+			break
+		}
+		e = a.ensureAuthorizationPermission(ctx, stream, "Subscribe")
+	}
+	if e != nil {
+		a.logger.Errorf("api: Failed to authorize call on resource: %v", e)
+		return nil, e
 	}
 
 	coordinator, epoch, status := a.metadata.JoinConsumerGroup(ctx, &proto.JoinConsumerGroupOp{
@@ -608,6 +646,11 @@ func (a *apiServer) LeaveConsumerGroup(ctx context.Context, req *client.LeaveCon
 		return nil, status.Error(codes.InvalidArgument, "No consumerId provided")
 	}
 
+	if e := a.ensureGroupPermission(ctx, req.GroupId); e != nil {
+		a.logger.Errorf("api: Failed to authorize call on resource: %v", e)
+		return nil, e
+	}
+
 	status := a.metadata.LeaveConsumerGroup(ctx, &proto.LeaveConsumerGroupOp{
 		GroupId:    req.GroupId,
 		ConsumerId: req.ConsumerId,
@@ -635,6 +678,11 @@ func (a *apiServer) FetchConsumerGroupAssignments(ctx context.Context, req *clie
 	}
 	if req.ConsumerId == "" {
 		return nil, status.Error(codes.InvalidArgument, "No consumerId provided")
+	}
+
+	if e := a.ensureGroupPermission(ctx, req.GroupId); e != nil {
+		a.logger.Errorf("api: Failed to authorize call on resource: %v", e)
+		return nil, e
 	}
 
 	assignments, epoch, err := a.metadata.GetConsumerGroupAssignments(
@@ -683,6 +731,11 @@ func (a *apiServer) ReportConsumerGroupCoordinator(ctx context.Context, req *cli
 		return nil, status.Error(codes.InvalidArgument, "No coordinator provided")
 	}
 
+	if e := a.ensureGroupPermission(ctx, req.GroupId); e != nil {
+		a.logger.Errorf("api: Failed to authorize call on resource: %v", e)
+		return nil, e
+	}
+
 	status := a.metadata.ReportGroupCoordinator(ctx, &proto.ReportConsumerGroupCoordinatorOp{
 		GroupId:     req.GroupId,
 		ConsumerId:  req.ConsumerId,
@@ -695,42 +748,86 @@ func (a *apiServer) ReportConsumerGroupCoordinator(ctx context.Context, req *cli
 	return new(client.ReportConsumerGroupCoordinatorResponse), nil
 }
 
-// isValidSubject indicates if the string is a valid NATS subject.
-func isValidSubject(subj string) bool {
-	if strings.ContainsAny(subj, " \t\r\n") {
-		return false
+// ensureAuthorizationPermission checks that the client may call apiMethod on
+// the resource (a stream name, "*", or a group object from groupAuthzObject).
+// It returns a gRPC status error: PermissionDenied when the policy denies the
+// call, Unauthenticated when the client has no identity, Internal when the
+// policy can't be evaluated.
+func (a *apiServer) ensureAuthorizationPermission(ctx context.Context, resource, apiMethod string) error {
+	if !a.config.TLSClientAuthz {
+		return nil
 	}
-	tokens := strings.Split(subj, ".")
-	for _, t := range tokens {
-		if len(t) == 0 {
-			return false
-		}
+	clientID, _ := ctx.Value("clientID").(string)
+	if clientID == "" {
+		return status.Error(codes.Unauthenticated, "api: Failed to retrieve client ID")
 	}
-	return true
+
+	ok, err := a.enforcePolicy(clientID, resource, apiMethod)
+	if err != nil {
+		a.logger.Errorf("api: Failed to enforce policy: %v", err)
+		return status.Error(codes.Internal, "api: Failed to enforce authorization policy")
+	}
+	if !ok {
+		return status.Error(codes.PermissionDenied,
+			fmt.Sprintf("The client is not authorized to call %s on resource %s", apiMethod, resource))
+	}
+	return nil
 }
 
-func (a *apiServer) ensureAuthorizationPermission(ctx context.Context, stream, apiMethod string) error {
-	// Verify authorization permissions
-	if a.config.TLSClientAuthz {
-		clientID, _ := ctx.Value("clientID").(string)
+// groupAuthzAction is the policy action for every consumer-group operation:
+// joining, leaving, fetching assignments, reporting the coordinator,
+// subscribing as a member, and the group's cursors. Consumer ids aren't bound
+// to client identities, so these are equally powerful and one action covers
+// them (authorization is per group, not per member).
+const groupAuthzAction = "ConsumerGroup"
 
-		if clientID == "" {
-			return errors.New("api: Failed to retrieve client ID")
-		}
+// groupCursorPrefix is the cursor id prefix consumer groups use for their
+// committed positions (go-liftbridge: "__group:<groupId>").
+const groupCursorPrefix = "__group:"
 
-		ok, err := a.enforcePolicy(clientID, stream, apiMethod)
-		if err != nil {
-			a.logger.Errorf("api: Failed to enforce policy")
-			return err
-		}
-		if !ok {
-			errorMessage := fmt.Sprintf("The client is not authorized to call %s on resource %s", apiMethod, stream)
-			return errors.New(errorMessage)
+// groupAuthzObject is the policy object for a consumer group. The prefix keeps
+// groups apart from streams in the policy namespace.
+func groupAuthzObject(groupID string) string {
+	return "group:" + groupID
+}
 
+// ensureGroupPermission checks the ConsumerGroup action on the group.
+func (a *apiServer) ensureGroupPermission(ctx context.Context, groupID string) error {
+	return a.ensureAuthorizationPermission(ctx, groupAuthzObject(groupID), groupAuthzAction)
+}
+
+// ensureSubscribePermission checks Subscribe on the stream and, for a
+// consumer-group subscription, the group permission: being allowed to read a
+// stream doesn't make a client a member of someone else's group.
+func (a *apiServer) ensureSubscribePermission(ctx context.Context, req *client.SubscribeRequest) error {
+	if err := a.ensureAuthorizationPermission(ctx, req.Stream, "Subscribe"); err != nil {
+		return err
+	}
+	if req.Consumer != nil && req.Consumer.GroupId != "" {
+		return a.ensureGroupPermission(ctx, req.Consumer.GroupId)
+	}
+	return nil
+}
+
+// ensureCursorGroupPermission checks the group permission when the cursor id is
+// a consumer group's committed position.
+func (a *apiServer) ensureCursorGroupPermission(ctx context.Context, cursorID string) error {
+	if !strings.HasPrefix(cursorID, groupCursorPrefix) {
+		return nil
+	}
+	return a.ensureGroupPermission(ctx, strings.TrimPrefix(cursorID, groupCursorPrefix))
+}
+
+// ensureNotReservedStream rejects client publishes to the server's own streams
+// (cursors, activity); the server writes them through publishInternal.
+func ensureNotReservedStream(stream string) *client.PublishAsyncError {
+	if isReservedStream(stream) {
+		return &client.PublishAsyncError{
+			Code:    client.PublishAsyncError_BAD_REQUEST,
+			Message: fmt.Sprintf("stream is reserved: %s", stream),
 		}
 	}
 	return nil
-
 }
 
 func (a *apiServer) ensureCreateStreamPrecondition(req *client.CreateStreamRequest) *status.Status {
@@ -850,15 +947,29 @@ func (a *apiServer) getPublishSubject(req *client.PublishRequest) (string, *clie
 			Message: fmt.Sprintf("no such stream: %s", req.Stream),
 		}
 	}
-	subject := stream.GetSubject()
-	if req.Partition > 0 {
-		subject = fmt.Sprintf("%s.%d", subject, req.Partition)
-	}
-	return subject, nil
+	return a.partitionSubject(req.Stream, req.Partition), nil
 }
 
+// newPublishedMessage returns the message sent over NATS to the partition
+// leader for a publish request, with the server-generated ack inbox.
+func newPublishedMessage(req *client.PublishRequest, ackInbox string) *proto.PublishedMessage {
+	return &proto.PublishedMessage{
+		Key:            req.Key,
+		Value:          req.Value,
+		Stream:         req.Stream,
+		Partition:      req.Partition,
+		Headers:        req.Headers,
+		AckInbox:       ackInbox,
+		CorrelationId:  req.CorrelationId,
+		AckPolicy:      int32(req.AckPolicy),
+		ExpectedOffset: req.ExpectedOffset,
+	}
+}
+
+// publish publishes a message to its stream partition's subject and, if an ack
+// is expected and the context has a deadline, waits for the ack.
 func (a *apiServer) publish(ctx context.Context, subject, ackInbox string,
-	ackPolicy client.AckPolicy, msg *client.Message) (*client.Ack, error) {
+	ackPolicy client.AckPolicy, msg *proto.PublishedMessage) (*client.Ack, error) {
 
 	buf, err := proto.MarshalPublish(msg)
 	if err != nil {
@@ -867,6 +978,7 @@ func (a *apiServer) publish(ctx context.Context, subject, ackInbox string,
 
 	// If AckPolicy is NONE or a timeout isn't specified, then we will fire and
 	// forget.
+	a.waitForLeaderInterest(ctx, msg.Stream, msg.Partition, subject)
 	_, hasDeadline := ctx.Deadline()
 	if ackPolicy == client.AckPolicy_NONE || !hasDeadline {
 		if err := a.ncPublishes.Publish(subject, buf); err != nil {
@@ -896,8 +1008,9 @@ func (a *apiServer) publishSync(ctx context.Context, subject,
 
 	ackMsg, err := sub.NextMsgWithContext(ctx)
 	if err != nil {
-		if err == nats.ErrTimeout {
-			err = status.Error(codes.DeadlineExceeded, err.Error())
+		// NextMsgWithContext returns the context's error when it expires.
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return nil, status.FromContextError(err).Err()
 		}
 		return nil, err
 	}
@@ -1036,6 +1149,8 @@ type publishAsyncSession struct {
 	*apiServer
 	mu       sync.Mutex
 	inflight int32
+	sendMu   sync.Mutex
+	closed   bool
 	stream   client.API_PublishAsyncServer
 	ackInbox string
 	sub      *nats.Subscription
@@ -1071,7 +1186,7 @@ func (p *publishAsyncSession) dispatchAcks() error {
 			return
 		}
 
-		if err := p.stream.Send(&client.PublishResponse{CorrelationId: ack.CorrelationId, Ack: ack}); err != nil {
+		if err := p.send(&client.PublishResponse{CorrelationId: ack.CorrelationId, Ack: ack}); err != nil {
 			p.logger.Errorf("api: Failed to send PublishAsync response: %v", err)
 		}
 	})
@@ -1101,8 +1216,18 @@ func (p *publishAsyncSession) publishLoop() error {
 		err = p.ensureAuthorizationPermission(p.stream.Context(), req.Stream, "Publish")
 		if err != nil {
 			p.logger.Errorf("api: Failed to authorize call on resource: %v", err)
-			permissionDeniedAsyncError := &client.PublishAsyncError{Code: client.PublishAsyncError_PERMISSION_DENIED, Message: err.Error()}
+			permissionDeniedAsyncError := &client.PublishAsyncError{
+				Code:    client.PublishAsyncError_PERMISSION_DENIED,
+				Message: status.Convert(err).Message(),
+			}
 			p.sendPublishAsyncError(req.CorrelationId, permissionDeniedAsyncError)
+			continue
+		}
+
+		if e := ensureNotReservedStream(req.Stream); e != nil {
+			p.logger.Errorf("api: Failed to publish async message: %v", e.Message)
+			p.sendPublishAsyncError(req.CorrelationId, e)
+			continue
 		}
 
 		if e := p.ensurePublishPreconditions(req); e != nil {
@@ -1110,8 +1235,6 @@ func (p *publishAsyncSession) publishLoop() error {
 			p.sendPublishAsyncError(req.CorrelationId, e)
 			continue
 		}
-
-		req.AckInbox = p.ackInbox
 
 		p.logger.Debugf("api: PublishAsync [stream=%s, partition=%d]", req.Stream, req.Partition)
 
@@ -1130,17 +1253,7 @@ func (p *publishAsyncSession) publishLoop() error {
 			})
 			continue
 		}
-		msg, err := proto.MarshalPublish(&client.Message{
-			Key:           req.Key,
-			Value:         req.Value,
-			Stream:        req.Stream,
-			Subject:       subject,
-			Headers:       req.Headers,
-			AckInbox:      req.AckInbox,
-			CorrelationId: req.CorrelationId,
-			AckPolicy:     req.AckPolicy,
-			Offset:        req.ExpectedOffset,
-		})
+		msg, err := proto.MarshalPublish(newPublishedMessage(req, p.ackInbox))
 		if err != nil {
 			err = errors.Wrap(err, "failed to marshal message")
 			p.logger.Errorf("api: Failed to publish async message: %v", err)
@@ -1150,6 +1263,7 @@ func (p *publishAsyncSession) publishLoop() error {
 			})
 			continue
 		}
+		p.waitForLeaderInterest(p.stream.Context(), req.Stream, req.Partition, subject)
 		if err := p.ncPublishes.Publish(subject, msg); err != nil {
 			err = errors.Wrap(err, "failed to publish to NATS")
 			p.logger.Errorf("api: Failed to publish async message: %v", err)
@@ -1157,6 +1271,8 @@ func (p *publishAsyncSession) publishLoop() error {
 				Code:    client.PublishAsyncError_INTERNAL,
 				Message: err.Error(),
 			})
+			// Not published: no ack is coming (#525).
+			continue
 		}
 
 		// Increment in-flight count if we're expecting an ack.
@@ -1168,18 +1284,28 @@ func (p *publishAsyncSession) publishLoop() error {
 	}
 }
 
+// send serializes responses written to the gRPC server stream and skips
+// sending after the session closes.
+func (p *publishAsyncSession) send(resp *client.PublishResponse) error {
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	if p.closed {
+		return nil
+	}
+	return p.stream.Send(resp)
+}
+
 // sendPublishAsyncError sends a PublishResponse containing an error back to
 // the client.
 func (p *publishAsyncSession) sendPublishAsyncError(correlationID string, err *client.PublishAsyncError) {
 	resp := &client.PublishResponse{
 		CorrelationId: correlationID,
-		// Set an Ack with an empty correlation id so we don't break older
-		// clients that are unaware of AsyncError. TODO (2.0.0): Remove when
-		// clients are expected to check for AsyncError.
+		// An empty Ack for clients older than AsyncError, which read the
+		// Ack on every response; go-liftbridge v2 and v3 ignore it.
 		Ack:        &client.Ack{CorrelationId: ""},
 		AsyncError: err,
 	}
-	if err := p.stream.Send(resp); err != nil {
+	if err := p.send(resp); err != nil {
 		p.logger.Errorf("api: Failed to send PublishAsync error response: %v", err)
 	}
 }
@@ -1203,12 +1329,21 @@ func (p *publishAsyncSession) close() {
 	if p.sub != nil {
 		p.sub.Unsubscribe()
 	}
+	// Wait for any in-flight stream.Send before returning from PublishAsync so
+	// Send is never called after the RPC handler finishes. If a custom client
+	// half-closes without reading acks, a flow-control-blocked Send can hold
+	// sendMu until the client reads or drops the connection; the Go client
+	// (client/) closes the connection instead of half-closing, so this
+	// trade-off is safe.
+	p.sendMu.Lock()
+	p.closed = true
+	p.sendMu.Unlock()
 }
 
 // isReservedStream indicates if the provided stream name is a reserved stream.
 func isReservedStream(stream string) bool {
 	for _, reserved := range reservedStreams {
-		if stream == reserved {
+		if stream == reserved || foldStreamName(stream) == foldStreamName(reserved) {
 			return true
 		}
 	}

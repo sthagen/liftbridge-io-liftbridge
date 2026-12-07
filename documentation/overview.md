@@ -3,26 +3,21 @@ id: overview
 title: Liftbridge Overview
 ---
 
-Liftbridge is a server that implements a durable, replicated, and scalable
-message log. The vision for Liftbridge is to provide a "Kafka-lite" solution
-designed with the [Go](https://go.dev) community first in mind. Unlike Kafka,
-which is built on the JVM and whose canonical client library is Java (or the
-C-based librdkafka), Liftbridge and its canonical client,
-[go-liftbridge](https://github.com/liftbridge-io/go-liftbridge), are
-implemented in Go. The ultimate goal of Liftbridge is to provide a lightweight
-message-streaming solution with a focus on simplicity and usability.
+Liftbridge is an open source streaming and pipeline engine. It ingests events
+into durable, replicated streams and moves them where they need to go through
+native pipelines and connectors, every one of them open source and free. The
+streaming core described in these docs is what ships today; pipelines and
+connectors are in development (see the [roadmap](./roadmap.md)).
 
-To this end, Liftbridge was designed to bridge the gap between sophisticated
-but complex log-based messaging systems like Apache Kafka and Apache Pulsar and
-simpler, cloud-native solutions. There is no ZooKeeper or other unwieldy
-dependencies, no JVM, no complicated API or configuration, and client libraries
-are implemented using [gRPC](https://grpc.io).
+Liftbridge is a single binary written in [Go](https://go.dev), as is its
+canonical client ([`client/`](https://github.com/liftbridge-io/liftbridge/tree/master/client) in the same repository).
+There is no ZooKeeper or other external coordination service (cluster metadata
+is replicated with Raft), no JVM, and client libraries are implemented using
+[gRPC](https://grpc.io).
 
-Liftbridge is implemented on top of [NATS](https://nats.io), a lightweight,
-high-performance pub/sub messaging system. This means it can be added to an
-existing NATS deployment to provide message durability with no code changes. If
-you are not already using NATS or not familiar with it, Liftbridge can be
-deployed with NATS as an implementation detail.
+Internally, Liftbridge uses [NATS](https://nats.io) for cluster communication.
+NATS runs inside every Liftbridge node and isn't exposed (see
+[Clustering](./embedded_nats.md)), so a deployment has nothing else to run.
 
 Streams in Liftbridge are partitioned for horizontal scalability. By default,
 streams have a single partition. Each partition has a leader and is replicated

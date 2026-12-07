@@ -1,4 +1,4 @@
-FROM golang:1.25-alpine as build-base
+FROM golang:1.27-alpine as build-base
 
 ARG VERSION=dev
 ARG TARGETOS=linux
@@ -9,6 +9,7 @@ RUN apk update && apk upgrade && \
 
 WORKDIR /workspace
 COPY go.mod go.sum ./
+COPY client/go.mod client/go.sum ./client/
 RUN go mod download
 
 COPY . .
@@ -20,7 +21,9 @@ RUN go build -mod=readonly \
 
 FROM alpine:latest
 RUN addgroup -g 1001 -S liftbridge && adduser -u 1001 -S liftbridge -G liftbridge
-RUN mkdir -p /tmp/liftbridge && chown liftbridge:liftbridge /tmp/liftbridge
+# The data directory must exist and belong to the liftbridge user before it's
+# declared a volume: otherwise Docker creates it owned by root.
+RUN mkdir -p /tmp/liftbridge/liftbridge-default && chown -R liftbridge:liftbridge /tmp/liftbridge
 COPY --chown=liftbridge:liftbridge --from=build-base /workspace/liftbridge /usr/local/bin/liftbridge
 EXPOSE 9292
 VOLUME "/tmp/liftbridge/liftbridge-default"

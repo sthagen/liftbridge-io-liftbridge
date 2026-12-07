@@ -59,6 +59,9 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
+        with:
+          # The pin check compares client/ with its release tag.
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v6
@@ -68,6 +71,16 @@ jobs:
 
       - name: Run tests
         run: go test -race -v ./...
+
+      # The Go client and API code are their own module (client/).
+      - name: Run client tests
+        working-directory: client
+        run: go test -race -count=1 ./...
+
+      # The release must pin the client module to a published version: see
+      # RELEASING.md.
+      - name: Check module pins
+        run: ./scripts/check-module-pins.sh
 
   # Build Go binaries for all platforms
   build-binaries:
@@ -336,7 +349,7 @@ jobs:
           # Create default config
           cat > ${PKG_DIR}/etc/liftbridge/liftbridge.yaml << 'CONFIG'
           # Liftbridge Configuration
-          # See: https://liftbridge.io/docs/configuration.html
+          # See: https://github.com/liftbridge-io/liftbridge/blob/master/documentation/configuration.md
 
           # Server listen address
           host: "0.0.0.0"
@@ -349,27 +362,31 @@ jobs:
           logging:
             level: info
 
-          # NATS connection (adjust for your setup)
-          nats:
-            servers:
-              - "nats://localhost:4222"
-
-          # Clustering configuration
+          # Clustering configuration. This default runs a single node.
           clustering:
             # Unique server ID (auto-generated if not set)
             # server.id: "server-1"
             namespace: "liftbridge-default"
             raft:
-              # Set to true for first node to bootstrap cluster
-              bootstrap.seed: false
+              # Bootstraps a new cluster with this node. In a multi-node
+              # cluster, set it on one node only.
+              bootstrap.seed: true
+            # For a multi-node cluster: listen for the other nodes, list them
+            # all as seeds, and share a secret.
+            # listen: "0.0.0.0:9393"
+            # seeds:
+            #   - "node-1:9393"
+            #   - "node-2:9393"
+            #   - "node-3:9393"
+            # secret: "<shared secret>"
           CONFIG
 
           # Create systemd service
           cat > ${PKG_DIR}/lib/systemd/system/liftbridge.service << 'SERVICE'
           [Unit]
           Description=Liftbridge Message Streaming Server
-          Documentation=https://liftbridge.io
-          After=network.target nats.service
+          Documentation=https://github.com/liftbridge-io/liftbridge/tree/master/documentation
+          After=network.target
 
           [Service]
           Type=simple
@@ -398,7 +415,7 @@ jobs:
            Liftbridge provides lightweight, fault-tolerant message streams by
            implementing a durable, replicated, and scalable message log.
            It is designed as a Kafka-lite solution for the Go community.
-          Homepage: https://liftbridge.io
+          Homepage: https://github.com/liftbridge-io/liftbridge
           EOF
 
           # Create postinst script
@@ -501,7 +518,7 @@ jobs:
           # Create default config
           cat > liftbridge-${VERSION}/liftbridge.yaml << 'CONFIG'
           # Liftbridge Configuration
-          # See: https://liftbridge.io/docs/configuration.html
+          # See: https://github.com/liftbridge-io/liftbridge/blob/master/documentation/configuration.md
 
           host: "0.0.0.0"
           port: 9292
@@ -510,14 +527,12 @@ jobs:
           logging:
             level: info
 
-          nats:
-            servers:
-              - "nats://localhost:4222"
-
+          # This default runs a single node; see the configuration docs for
+          # clustering.listen, clustering.seeds and clustering.secret.
           clustering:
             namespace: "liftbridge-default"
             raft:
-              bootstrap.seed: false
+              bootstrap.seed: true
           CONFIG
 
           tar -czf ~/rpmbuild/SOURCES/liftbridge-${VERSION}.tar.gz liftbridge-${VERSION}
@@ -526,8 +541,8 @@ jobs:
           cat > ~/rpmbuild/SOURCES/liftbridge.service << 'SERVICE'
           [Unit]
           Description=Liftbridge Message Streaming Server
-          Documentation=https://liftbridge.io
-          After=network.target nats.service
+          Documentation=https://github.com/liftbridge-io/liftbridge/tree/master/documentation
+          After=network.target
 
           [Service]
           Type=simple
@@ -550,7 +565,7 @@ jobs:
           Release:        1%{?dist}
           Summary:        Lightweight, fault-tolerant message streams
           License:        Apache-2.0
-          URL:            https://liftbridge.io
+          URL:            https://github.com/liftbridge-io/liftbridge
           Source0:        liftbridge-${VERSION}.tar.gz
           Source1:        liftbridge.service
 
@@ -761,6 +776,9 @@ jobs:
           draft: true
           prerelease: false
           tag_name: v${{ needs.prepare.outputs.version }}
+          # Tag the commit that was built (the release branch, with its client
+          # pin), not the default branch.
+          target_commitish: ${{ github.sha }}
           name: Liftbridge ${{ needs.prepare.outputs.version }}
           body_path: release-notes.md
           files: |

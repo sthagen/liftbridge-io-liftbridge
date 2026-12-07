@@ -1,15 +1,19 @@
-FROM golang:1.25-alpine as build-base
-
-RUN go install github.com/liftbridge-io/liftbridge@master
+# Build from the repository root: docker build -f docker/dev-standalone/Dockerfile .
+FROM golang:1.27-alpine as build-base
+WORKDIR /workspace
+COPY go.mod go.sum ./
+COPY client/go.mod client/go.sum ./client/
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -mod=readonly -o liftbridge
 
 FROM alpine:latest
-COPY --from=build-base /go/bin/liftbridge /usr/local/bin/liftbridge
+COPY --from=build-base /workspace/liftbridge /usr/local/bin/liftbridge
 
-EXPOSE 9292 4222 8222 6222
+EXPOSE 9292
 
 VOLUME "/tmp/liftbridge/liftbridge-default"
 
-COPY docker/dev-standalone/nats-server.conf nats-server.conf
 COPY docker/dev-standalone/liftbridge.yaml liftbridge.yaml
 
 ENTRYPOINT ["liftbridge", "-c", "liftbridge.yaml"]

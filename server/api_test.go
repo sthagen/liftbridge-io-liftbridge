@@ -5,16 +5,16 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	lift "github.com/liftbridge-io/go-liftbridge/v2"
-	proto "github.com/liftbridge-io/liftbridge-api/v2/go"
-	natsdTest "github.com/nats-io/nats-server/v2/test"
-	"github.com/nats-io/nats.go"
+	lift "github.com/liftbridge-io/liftbridge/client/v3"
+	proto "github.com/liftbridge-io/liftbridge/client/v3/api"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -51,15 +51,15 @@ func TestCreateStream(t *testing.T) {
 	require.NoError(t, err)
 	defer client.Close()
 
-	err = client.CreateStream(context.Background(), "foo", "bar")
+	err = client.CreateStream(context.Background(), "bar")
 	require.NoError(t, err)
 
 	// Creating the same stream returns ErrStreamExists.
-	err = client.CreateStream(context.Background(), "foo", "bar")
+	err = client.CreateStream(context.Background(), "bar")
 	require.Equal(t, lift.ErrStreamExists, err)
 
 	// Creating a reserved stream fails.
-	err = client.CreateStream(context.Background(), "foo", cursorsStream)
+	err = client.CreateStream(context.Background(), cursorsStream)
 	require.Error(t, err)
 }
 
@@ -85,11 +85,11 @@ func TestCreateStreamPropagate(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err = client.CreateStream(ctx, "foo", "foo")
+	err = client.CreateStream(ctx, "foo")
 	require.NoError(t, err)
 
 	// Creating the same stream returns ErrStreamExists.
-	err = client.CreateStream(context.Background(), "foo", "foo")
+	err = client.CreateStream(context.Background(), "foo")
 	require.Equal(t, lift.ErrStreamExists, err)
 }
 
@@ -97,13 +97,8 @@ func TestCreateStreamPropagate(t *testing.T) {
 func TestCreateStreamNoMetadataLeader(t *testing.T) {
 	defer cleanupStorage(t)
 
-	// Use an external NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
-
 	// Configure first server.
 	s1Config := getTestConfig("a", true, 0)
-	s1Config.EmbeddedNATS = false
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
 
@@ -123,7 +118,7 @@ func TestCreateStreamNoMetadataLeader(t *testing.T) {
 	require.NoError(t, err)
 	defer client.Close()
 
-	err = client.CreateStream(context.Background(), "foo", "foo")
+	err = client.CreateStream(context.Background(), "foo")
 	require.Error(t, err)
 	st := status.Convert(err)
 	require.Equal(t, "no known metadata leader", st.Message())
@@ -146,7 +141,7 @@ func TestCreateStreamInsufficientReplicas(t *testing.T) {
 	require.NoError(t, err)
 	defer client.Close()
 
-	err = client.CreateStream(context.Background(), "foo", "foo",
+	err = client.CreateStream(context.Background(), "foo",
 		lift.ReplicationFactor(2))
 	require.Error(t, err)
 }
@@ -167,7 +162,7 @@ func TestCreateStreamPartitioned(t *testing.T) {
 	require.NoError(t, err)
 	defer client.Close()
 
-	err = client.CreateStream(context.Background(), "foo", "foo", lift.Partitions(3))
+	err = client.CreateStream(context.Background(), "foo", lift.Partitions(3))
 	require.NoError(t, err)
 
 	stream := s1.metadata.GetStream("foo")
@@ -181,28 +176,6 @@ func TestCreateStreamPartitioned(t *testing.T) {
 	leaderCounts := s1.metadata.BrokerLeaderCounts()
 	require.Len(t, leaderCounts, 1)
 	require.Equal(t, 3, leaderCounts[s1.config.Clustering.ServerID])
-}
-
-// Ensure creating a stream with an invalid NATS subject fails.
-func TestCreateStreamInvalidSubject(t *testing.T) {
-	defer cleanupStorage(t)
-
-	// Configure server.
-	s1Config := getTestConfig("a", true, 5050)
-	s1 := runServerWithConfig(t, s1Config)
-	defer s1.Stop()
-
-	getMetadataLeader(t, 10*time.Second, s1)
-
-	client, err := lift.Connect([]string{"localhost:5050"})
-	require.NoError(t, err)
-	defer client.Close()
-
-	err = client.CreateStream(context.Background(), "foo bar", "bar")
-	require.Error(t, err)
-
-	err = client.CreateStream(context.Background(), "", "bar")
-	require.Error(t, err)
 }
 
 // Ensure subscribing to a non-existent stream returns an error.
@@ -248,7 +221,7 @@ func TestDeleteStream(t *testing.T) {
 	err = client.DeleteStream(context.Background(), "foo")
 	require.Error(t, err)
 
-	err = client.CreateStream(context.Background(), "foo", "foo", lift.Partitions(3))
+	err = client.CreateStream(context.Background(), "foo", lift.Partitions(3))
 	require.NoError(t, err)
 
 	_, err = os.Stat(filepath.Join(s1Config.DataDir, "streams", "foo"))
@@ -282,7 +255,7 @@ func TestDeleteStream(t *testing.T) {
 	require.Len(t, leaderCounts, 1)
 	require.Equal(t, 0, leaderCounts[s1.config.Clustering.ServerID])
 
-	err = client.CreateStream(context.Background(), "foo", "foo", lift.Partitions(3))
+	err = client.CreateStream(context.Background(), "foo", lift.Partitions(3))
 	require.NoError(t, err)
 
 	// Deleting a reserved stream fails.
@@ -312,7 +285,7 @@ func TestDeleteStreamPropagate(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err = client.CreateStream(ctx, "foo", "foo")
+	err = client.CreateStream(ctx, "foo")
 	require.NoError(t, err)
 
 	err = client.DeleteStream(context.Background(), "foo")
@@ -342,8 +315,7 @@ func TestSubscribeStreamNotLeader(t *testing.T) {
 	defer client.Close()
 
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name,
+	err = client.CreateStream(context.Background(), name,
 		lift.ReplicationFactor(2))
 	require.NoError(t, err)
 
@@ -397,8 +369,7 @@ func TestSubscribeStreamNotLeaderDefaultBehavior(t *testing.T) {
 	defer client.Close()
 
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name,
+	err = client.CreateStream(context.Background(), name,
 		lift.ReplicationFactor(2))
 	require.NoError(t, err)
 
@@ -452,8 +423,7 @@ func TestStreamReceiveMsgFromReplica(t *testing.T) {
 	defer client.Close()
 
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name, lift.ReplicationFactor(2))
+	err = client.CreateStream(context.Background(), name, lift.ReplicationFactor(2))
 	require.NoError(t, err)
 
 	num := 5
@@ -504,10 +474,11 @@ func TestStreamReceiveMsgFromReplica(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	// Wait to receive initial messages.
+	// Wait to receive initial messages. The follower learns the leader's HW
+	// as it advances, not after its idle wait (#491).
 	select {
 	case <-ch1:
-	case <-time.After(10 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("Did not receive all expected messages")
 	}
 
@@ -528,7 +499,7 @@ func TestStreamReceiveMsgFromReplica(t *testing.T) {
 	// Wait to receive remaining messages.
 	select {
 	case <-ch2:
-	case <-time.After(10 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("Did not receive all expected messages")
 	}
 
@@ -574,8 +545,7 @@ func TestStreamPublishSubscribe(t *testing.T) {
 	defer client.Close()
 
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name)
+	err = client.CreateStream(context.Background(), name)
 	require.NoError(t, err)
 
 	num := 5
@@ -688,8 +658,7 @@ func TestLegacyPublish(t *testing.T) {
 	defer client.Close()
 
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name, lift.Partitions(2))
+	err = client.CreateStream(context.Background(), name, lift.Partitions(2))
 	require.NoError(t, err)
 
 	conn, err := grpc.Dial("localhost:5050", grpc.WithInsecure())
@@ -740,40 +709,29 @@ func TestLegacyPublish(t *testing.T) {
 	require.Error(t, err)
 }
 
-// Ensure publishing to a NATS subject works.
-func TestPublishToSubject(t *testing.T) {
+// Ensure a publish whose ack doesn't arrive before the context's deadline
+// fails with DeadlineExceeded, and one whose context is canceled fails with
+// Canceled, rather than with a non-status error.
+func TestPublishSyncContextErrors(t *testing.T) {
 	defer cleanupStorage(t)
 
-	// Configure server.
-	s1Config := getTestConfig("a", true, 5050)
-	s1 := runServerWithConfig(t, s1Config)
-	defer s1.Stop()
+	server := runServerWithConfig(t, getTestConfig("a", true, 0))
+	defer server.Stop()
 
-	getMetadataLeader(t, 10*time.Second, s1)
+	// Nothing consumes this subject, so no ack is ever sent.
+	subject := server.getAckInbox()
 
-	client, err := lift.Connect([]string{"localhost:5050"})
-	require.NoError(t, err)
-	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err := server.api.publishSync(ctx, subject, server.getAckInbox(), []byte("hello"))
+	require.Error(t, err)
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
 
-	// Create NATS connection.
-	nc, err := nats.GetDefaultOptions().Connect()
-	require.NoError(t, err)
-	defer nc.Close()
-
-	sub, err := nc.SubscribeSync("foo.bar")
-	require.NoError(t, err)
-
-	// Publish message to subject.
-	_, err = client.PublishToSubject(context.Background(), "foo.bar", []byte("hello"),
-		lift.Key([]byte("key")), lift.AckPolicyNone())
-	require.NoError(t, err)
-
-	msg, err := sub.NextMsg(5 * time.Second)
-	require.NoError(t, err)
-	liftMsg, err := lift.UnmarshalMessage(msg.Data)
-	require.NoError(t, err)
-	require.Equal(t, []byte("hello"), liftMsg.Value())
-	require.Equal(t, []byte("key"), liftMsg.Key())
+	ctx, cancel = context.WithCancel(context.Background())
+	cancel()
+	_, err = server.api.publishSync(ctx, subject, server.getAckInbox(), []byte("hello"))
+	require.Error(t, err)
+	require.Equal(t, codes.Canceled, status.Code(err))
 }
 
 // Ensure subscribe sends a NotFound error when the partition is deleted.
@@ -893,7 +851,7 @@ func TestSubscribeStopPosition(t *testing.T) {
 
 	stream := "foo"
 	ctx := context.Background()
-	err = client.CreateStream(ctx, "foo", stream)
+	err = client.CreateStream(ctx, stream)
 	require.NoError(t, err)
 
 	// subscription to empty stream errors
@@ -1024,7 +982,7 @@ func TestSetFetchCursor(t *testing.T) {
 	partition := int32(2)
 	cursorID := "abc"
 
-	err = client.CreateStream(context.Background(), "foo", stream, lift.Partitions(5))
+	err = client.CreateStream(context.Background(), stream, lift.Partitions(5))
 	require.NoError(t, err)
 
 	// Fetching cursor that doesn't exist returns -1.
@@ -1078,7 +1036,7 @@ func TestFetchCursorEmpty(t *testing.T) {
 	partition := int32(0)
 	cursorID := "abc"
 
-	err = client.CreateStream(context.Background(), "foo", stream)
+	err = client.CreateStream(context.Background(), stream)
 	require.NoError(t, err)
 
 	// Override cursors HW to simulate cursors being committed and then the
@@ -1114,7 +1072,7 @@ func TestSetFetchCursorNoCache(t *testing.T) {
 	partition := int32(2)
 	cursorID := "abc"
 
-	err = client.CreateStream(context.Background(), "foo", stream, lift.Partitions(5))
+	err = client.CreateStream(context.Background(), stream, lift.Partitions(5))
 	require.NoError(t, err)
 
 	err = client.SetCursor(context.Background(), "foo", stream, partition, 2)
@@ -1187,7 +1145,7 @@ func TestFetchPartitionMetadataMessagesReceivedTimestamps(t *testing.T) {
 
 	stream := "foo"
 
-	err = client.CreateStream(context.Background(), "foo", stream)
+	err = client.CreateStream(context.Background(), stream)
 	require.NoError(t, err)
 
 	metadata, err := client.FetchPartitionMetadata(context.Background(), stream, 0)
@@ -1239,7 +1197,7 @@ func TestFetchPartitionMetadataPauseTimestamps(t *testing.T) {
 
 	stream := "foo"
 
-	err = client.CreateStream(context.Background(), "foo", stream)
+	err = client.CreateStream(context.Background(), stream)
 	require.NoError(t, err)
 
 	metadata, err := client.FetchPartitionMetadata(context.Background(), stream, 0)
@@ -1291,7 +1249,7 @@ func TestFetchPartitionMetadataReadonlyTimestamps(t *testing.T) {
 
 	stream := "foo"
 
-	err = client.CreateStream(context.Background(), "foo", stream)
+	err = client.CreateStream(context.Background(), stream)
 	require.NoError(t, err)
 
 	metadata, err := client.FetchPartitionMetadata(context.Background(), stream, 0)
@@ -1332,12 +1290,9 @@ func TestPublishAsync(t *testing.T) {
 	defer cleanupStorage(t)
 
 	// Use a central NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
 
 	// Configure server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
 
@@ -1348,7 +1303,7 @@ func TestPublishAsync(t *testing.T) {
 	defer client.Close()
 	stream := "foo"
 
-	err = client.CreateStream(context.Background(), "foo", stream)
+	err = client.CreateStream(context.Background(), stream)
 	require.NoError(t, err)
 
 	// channel for async error handler
@@ -1377,12 +1332,9 @@ func TestPublishAsyncWithConcurrencyNoAckPolicy(t *testing.T) {
 	defer cleanupStorage(t)
 
 	// Use a central NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
 
 	// Configure server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
 
@@ -1394,7 +1346,7 @@ func TestPublishAsyncWithConcurrencyNoAckPolicy(t *testing.T) {
 	stream := "foo"
 
 	// Create a stream and enable Optimistic Concurrency Control
-	err = client.CreateStream(context.Background(), "foo", stream, lift.OptimisticConcurrencyControl(true))
+	err = client.CreateStream(context.Background(), stream, lift.OptimisticConcurrencyControl(true))
 	require.NoError(t, err)
 
 	// channel for async error handler
@@ -1428,12 +1380,9 @@ func TestPublishAsyncWithConcurrencyErrorWrongOffset(t *testing.T) {
 	defer cleanupStorage(t)
 
 	// Use a central NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
 
 	// Configure server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
 
@@ -1445,7 +1394,7 @@ func TestPublishAsyncWithConcurrencyErrorWrongOffset(t *testing.T) {
 	stream := "foo"
 
 	// Create a stream and enable Optimistic Concurrency Control
-	err = client.CreateStream(context.Background(), "foo", stream, lift.OptimisticConcurrencyControl(true))
+	err = client.CreateStream(context.Background(), stream, lift.OptimisticConcurrencyControl(true))
 	require.NoError(t, err)
 
 	// channel for async error handler
@@ -1479,12 +1428,9 @@ func TestPublishAsyncWithConcurrencyIgnoreOffset(t *testing.T) {
 	defer cleanupStorage(t)
 
 	// Use a central NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
 
 	// Configure server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
 
@@ -1496,7 +1442,7 @@ func TestPublishAsyncWithConcurrencyIgnoreOffset(t *testing.T) {
 	stream := "foo"
 
 	// Create a stream and enable Optimistic Concurrency Control
-	err = client.CreateStream(context.Background(), "foo", stream, lift.OptimisticConcurrencyControl(true))
+	err = client.CreateStream(context.Background(), stream, lift.OptimisticConcurrencyControl(true))
 	require.NoError(t, err)
 
 	// channel for async error handler
@@ -1528,12 +1474,9 @@ func TestPublishAsyncWithConcurrencyCorrectOffset(t *testing.T) {
 	defer cleanupStorage(t)
 
 	// Use a central NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
 
 	// Configure server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
 
@@ -1545,7 +1488,7 @@ func TestPublishAsyncWithConcurrencyCorrectOffset(t *testing.T) {
 	stream := "foo"
 
 	// Create a stream and enable Optimistic Concurrency Control
-	err = client.CreateStream(context.Background(), "foo", stream, lift.OptimisticConcurrencyControl(true))
+	err = client.CreateStream(context.Background(), stream, lift.OptimisticConcurrencyControl(true))
 	require.NoError(t, err)
 
 	// channel for async error handler
@@ -1596,12 +1539,9 @@ func TestMultiplePublishAsyncWithConcurrency(t *testing.T) {
 	defer cleanupStorage(t)
 
 	// Use a central NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
 
 	// Configure server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
 
@@ -1619,7 +1559,7 @@ func TestMultiplePublishAsyncWithConcurrency(t *testing.T) {
 	stream := "foo"
 
 	// Create a stream and enable Optimistic Concurrency Control
-	err = client1.CreateStream(context.Background(), "foo", stream, lift.OptimisticConcurrencyControl(true))
+	err = client1.CreateStream(context.Background(), stream, lift.OptimisticConcurrencyControl(true))
 	require.NoError(t, err)
 
 	// channel for async error handler
@@ -1694,12 +1634,9 @@ func TestMultiplePublishAsyncWithConcurrencyRetryWithFetchMetadata(t *testing.T)
 	defer cleanupStorage(t)
 
 	// Use a central NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
 
 	// Configure server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
 
@@ -1717,7 +1654,7 @@ func TestMultiplePublishAsyncWithConcurrencyRetryWithFetchMetadata(t *testing.T)
 	stream := "foo"
 
 	// Create a stream and enable Optimistic Concurrency Control
-	err = client1.CreateStream(context.Background(), "foo", stream, lift.OptimisticConcurrencyControl(true))
+	err = client1.CreateStream(context.Background(), stream, lift.OptimisticConcurrencyControl(true))
 	require.NoError(t, err)
 
 	// channel for async error handler
@@ -1838,8 +1775,7 @@ func TestDataEncryptionStream(t *testing.T) {
 
 	// Create stream, enable encryption-at-rest
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name, lift.Encryption(true))
+	err = client.CreateStream(context.Background(), name, lift.Encryption(true))
 	require.NoError(t, err)
 
 	num := 5
@@ -1963,17 +1899,13 @@ func TestEncryptionALongwithNoEncryptionStreams(t *testing.T) {
 
 	// Create stream, enable encryption-at-rest
 	encryptedStreamName := "foo_encrypted"
-	encryptedSubjectName := "foo_encrypted"
-	err = clientForEncryptedStream.CreateStream(context.Background(),
-		encryptedSubjectName, encryptedStreamName,
+	err = clientForEncryptedStream.CreateStream(context.Background(), encryptedStreamName,
 		lift.Encryption(true))
 	require.NoError(t, err)
 
 	// Create stream, disable encryption-at-rest
 	nonEncryptedStreamName := "fo"
-	nonEncryptedSubject := "fo"
-	err = clientForNonEncryptedStream.CreateStream(context.Background(),
-		nonEncryptedSubject, nonEncryptedStreamName)
+	err = clientForNonEncryptedStream.CreateStream(context.Background(), nonEncryptedStreamName)
 	require.NoError(t, err)
 
 	// Prepare message
@@ -2116,8 +2048,7 @@ func TestDataEncryptionStreamOnError(t *testing.T) {
 
 	// Create stream, enable encryption-at-rest
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name, lift.Encryption(true))
+	err = client.CreateStream(context.Background(), name, lift.Encryption(true))
 
 	st := status.Convert(err)
 	require.Contains(t, st.Message(), "invalid AES key size")
@@ -2143,7 +2074,7 @@ func TestFetchMetadata(t *testing.T) {
 	defer client.Close()
 
 	// Create a stream with 5 partitions
-	err = client.CreateStream(context.Background(), "foo", "foo", lift.Partitions(5))
+	err = client.CreateStream(context.Background(), "foo", lift.Partitions(5))
 	require.NoError(t, err)
 
 	resp, err := client.FetchMetadata(context.Background())
@@ -2209,7 +2140,7 @@ func TestAuthzWithGrantedResource(t *testing.T) {
 
 	stream := "foo"
 	// Create Stream Success
-	err = client.CreateStream(context.Background(), stream, stream)
+	err = client.CreateStream(context.Background(), stream)
 	require.NoError(t, err)
 
 	// Delete Stream Success
@@ -2217,7 +2148,7 @@ func TestAuthzWithGrantedResource(t *testing.T) {
 	require.NoError(t, err)
 
 	// Re-create Stream Success
-	err = client.CreateStream(context.Background(), stream, stream)
+	err = client.CreateStream(context.Background(), stream)
 	require.NoError(t, err)
 
 	// Pause the stream.
@@ -2226,11 +2157,6 @@ func TestAuthzWithGrantedResource(t *testing.T) {
 
 	// Publish a message.
 	_, err = client.Publish(context.Background(), stream, []byte("hello"))
-	require.NoError(t, err)
-
-	// Publish a message using legacy method PublishToSubject
-	_, err = client.PublishToSubject(context.Background(), stream, []byte("hello"),
-		lift.Key([]byte("key")), lift.AckPolicyNone())
 	require.NoError(t, err)
 
 	// Subscribe for message
@@ -2295,7 +2221,7 @@ func TestAuthzWithDeniedResource(t *testing.T) {
 
 	stream := "bar"
 	// Create Stream Success
-	err = client.CreateStream(context.Background(), stream, stream)
+	err = client.CreateStream(context.Background(), stream)
 	require.NoError(t, err)
 
 	// Pause the stream Failed
@@ -2307,11 +2233,9 @@ func TestAuthzWithDeniedResource(t *testing.T) {
 	_, err = client.Publish(context.Background(), stream, []byte("hello"))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "The client is not authorized to call")
-
-	// PublishToSubject (legacy) should fail
-	_, err = client.PublishToSubject(context.Background(), stream, []byte("hello"),
-		lift.Key([]byte("key")), lift.AckPolicyNone())
-	require.Contains(t, err.Error(), "The client is not authorized to call")
+	// And nothing was published.
+	time.Sleep(200 * time.Millisecond)
+	require.Equal(t, int64(-1), s1.metadata.GetPartition(stream, 0).log.NewestOffset())
 
 	// Subscribe failed
 	err = client.Subscribe(context.Background(), stream,
@@ -2351,4 +2275,104 @@ func TestAuthzWithDeniedResource(t *testing.T) {
 	err = client.DeleteStream(context.Background(), stream)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "The client is not authorized to call")
+}
+
+type spyPublishAsyncStream struct {
+	grpc.ServerStream
+	ctx              context.Context
+	reqs             chan *proto.PublishRequest
+	firstAckEntered  chan struct{}
+	firstAckSignaled atomic.Bool
+	activeSends      atomic.Int32
+	concurrentSends  atomic.Bool
+	sent             []*proto.PublishResponse
+}
+
+func (s *spyPublishAsyncStream) Context() context.Context {
+	return s.ctx
+}
+
+func (s *spyPublishAsyncStream) Recv() (*proto.PublishRequest, error) {
+	req, ok := <-s.reqs
+	if !ok {
+		return nil, io.EOF
+	}
+	return req, nil
+}
+
+func (s *spyPublishAsyncStream) Send(resp *proto.PublishResponse) error {
+	if s.activeSends.Add(1) > 1 {
+		s.concurrentSends.Store(true)
+	}
+	defer s.activeSends.Add(-1)
+
+	if resp.CorrelationId == "ack-1" && s.firstAckSignaled.CompareAndSwap(false, true) {
+		close(s.firstAckEntered)
+		time.Sleep(25 * time.Millisecond)
+	}
+	s.sent = append(s.sent, resp)
+	return nil
+}
+
+// TestPublishAsyncSerializesConcurrentStreamSends verifies that NATS ack
+// callbacks in dispatchAcks and synchronous errors in publishLoop do not invoke
+// stream.Send concurrently, and that sends after session close are dropped.
+func TestPublishAsyncSerializesConcurrentStreamSends(t *testing.T) {
+	defer cleanupStorage(t)
+
+	// A running server: the session publishes through its embedded NATS.
+	srv := runServerWithConfig(t, getTestConfig("a", true, 0))
+	defer srv.Stop()
+
+	nc, err := testNATSConn(srv)
+	require.NoError(t, err)
+	defer nc.Close()
+
+	stream := &spyPublishAsyncStream{
+		ctx:             context.Background(),
+		reqs:            make(chan *proto.PublishRequest, 2),
+		firstAckEntered: make(chan struct{}),
+	}
+
+	session := srv.api.newPublishAsyncSession(stream)
+	require.NoError(t, session.dispatchAcks())
+	defer session.close()
+	// The ack below is published on another connection: make sure the
+	// server has the ack inbox subscription first, or it drops the ack.
+	require.NoError(t, session.ncPublishes.Flush())
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- session.publishLoop()
+	}()
+
+	// Deliver a NATS ack into dispatchAcks, then trigger a synchronous error
+	// from publishLoop while the ack Send is still executing.
+	ackBytes, err := protocol.MarshalAck(&proto.Ack{CorrelationId: "ack-1"})
+	require.NoError(t, err)
+	require.NoError(t, nc.Publish(session.ackInbox, ackBytes))
+
+	select {
+	case <-stream.firstAckEntered:
+	case <-time.After(5 * time.Second):
+		close(stream.reqs)
+		t.Fatal("timed out waiting for PublishAsync ack Send")
+	}
+
+	stream.reqs <- &proto.PublishRequest{
+		Stream:        "missing-stream",
+		Value:         []byte("boom"),
+		CorrelationId: "err-1",
+		AckPolicy:     proto.AckPolicy_LEADER,
+	}
+	close(stream.reqs)
+
+	require.NoError(t, <-errCh)
+	require.False(t, stream.concurrentSends.Load(), "stream.Send was called concurrently")
+	require.Len(t, stream.sent, 2)
+
+	// Verify sends after close are ignored.
+	session.close()
+	require.NoError(t, session.send(&proto.PublishResponse{CorrelationId: "after-close"}))
+	require.Len(t, stream.sent, 2)
 }

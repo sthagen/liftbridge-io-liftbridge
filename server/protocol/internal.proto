@@ -22,6 +22,8 @@ enum Op {
     LEAVE_CONSUMER_GROUP              = 12;
     REPORT_CONSUMER_GROUP_COORDINATOR = 13;
     CHANGE_CONSUMER_GROUP_COORDINATOR = 14;
+    RESET_SERVER                      = 15;
+    ADMIT_SERVER                      = 16;
 }
 
 message RaftLog {
@@ -39,6 +41,25 @@ message RaftLog {
     JoinConsumerGroupOp              joinConsumerGroupOp              = 12;
     LeaveConsumerGroupOp             leaveConsumerGroupOp             = 13;
     ChangeConsumerGroupCoordinatorOp changeConsumerGroupCoordinatorOp = 14;
+    ResetServerOp                    resetServerOp                    = 15;
+    AdmitServerOp                    admitServerOp                    = 16;
+}
+
+// ResetServerOp records that a server lost its data: it joined the metadata
+// Raft group without state after it was admitted (see AdmitServerOp). It's
+// removed from every ISR that has other members, the partitions it leads move
+// to another ISR member, and its join (nonce) is recorded.
+message ResetServerOp {
+    string serverID = 1;
+    string nonce    = 2; // The join's nonce (see RaftJoinRequest)
+}
+
+// AdmitServerOp records that a server takes part in the cluster: its first
+// join, or a server with state that wasn't recorded (a bootstrapping seed, a
+// member from before admissions existed). It never resets anything.
+message AdmitServerOp {
+    string serverID = 1;
+    string nonce    = 2; // The join's nonce (see RaftJoinRequest)
 }
 
 message CreateStreamOp {
@@ -51,6 +72,7 @@ message ShrinkISROp {
     string replicaToRemove = 3;
     string leader          = 4;
     uint64 leaderEpoch     = 5;
+    bool   checked         = 6; // Applying checks the leader and epoch, and that the replica is an ISR member other than the leader (unset in entries from earlier versions, which apply unchecked)
 }
 
 message ExpandISROp {
@@ -59,6 +81,8 @@ message ExpandISROp {
     string replicaToAdd = 3;
     string leader       = 4;
     uint64 leaderEpoch  = 5;
+    bool   checked      = 6; // Applying checks the leader and epoch, and that the replica is a replica not in the ISR (unset in entries from earlier versions, which apply unchecked)
+    uint64 expectedEpoch = 7; // If set, applies only if the partition's epoch is still this one (the leader counts the replica as pending until then)
 }
 
 message DeleteStreamOp {
@@ -69,11 +93,13 @@ message PauseStreamOp {
     string         stream     = 1;
     repeated int32 partitions = 2;
     bool           resumeAll  = 3;
+    bool           fence      = 4; // Applying sets the partitions' epoch (all of them if partitions is empty) to the entry's index (unset in entries from earlier versions)
 }
 
 message ResumeStreamOp {
     string         stream     = 1;
     repeated int32 partitions = 2;
+    bool           fence      = 3; // Applying sets the partitions' epoch to the entry's index (unset in entries from earlier versions)
 }
 
 message ReportLeaderOp {
@@ -85,9 +111,11 @@ message ReportLeaderOp {
 }
 
 message ChangeLeaderOp {
-    string stream    = 1;
-    int32  partition = 2;
-    string leader    = 3;
+    string stream              = 1;
+    int32  partition           = 2;
+    string leader              = 3;
+    string expectedLeader      = 4; // Leader being replaced; applying checks it's still the leader (with expectedLeaderEpoch) and that the new leader is in the ISR
+    uint64 expectedLeaderEpoch = 5; // 0 in entries from earlier versions, which apply unchecked
 }
 
 message ReportConsumerGroupCoordinatorOp {
@@ -193,18 +221,30 @@ message ConsumerGroup {
 
 // RaftJoinRequest is a request to join a Raft group.
 message RaftJoinRequest {
-    string nodeID   = 1; // ID of the joining node.
-    string nodeAddr = 2; // Address of the joining node.
+    string nodeID    = 1; // ID of the joining node.
+    string nodeAddr  = 2; // Address of the joining node.
+    string nonce     = 3; // Identifies this join: a retry with the same nonce gets the first answer
+    bool   admitOnly = 4; // The node has its state: admit it if it isn't, never reset it
 }
 
 // RaftJoinResponse is a response to a RaftJoinRequest.
 message RaftJoinResponse {
     string error = 1; // Error string, omitted if no error. 
+    uint64 index = 2; // Raft index the joining server must apply before starting partitions: its admission, after any reset of its earlier state.
+    bool   fresh = 3; // The joining server was admitted for the first time (it had no data to lose)
 }
 
 message MetadataSnapshot {
-    repeated Stream        streams = 1;
-    repeated ConsumerGroup groups  = 2;
+    repeated Stream         streams  = 1;
+    repeated ConsumerGroup  groups   = 2;
+    repeated AdmittedServer admitted = 3; // Servers that take part in the cluster (see AdmitServerOp)
+}
+
+message AdmittedServer {
+    string serverID = 1;
+    string nonce    = 2; // Nonce of the join that admitted (or last reset) it
+    uint64 index    = 3; // Raft index of that entry
+    bool   reset    = 4; // The record is a reset (see ResetServerOp), not a first admission
 }
 
 message ReplicationRequest {
@@ -214,11 +254,14 @@ message ReplicationRequest {
 }
 
 message LeaderEpochOffsetRequest {
-    uint64 leaderEpoch = 1;
+    uint64 leaderEpoch        = 1; // Latest leader epoch in the requester's log
+    uint64 currentLeaderEpoch = 2; // Requester's view of the partition leader epoch (0 = unknown, older replicas)
 }
 
 message LeaderEpochOffsetResponse {
-    int64 endOffset = 1;
+    int64  endOffset   = 1; // Last offset (inclusive) of leaderEpoch in the responder's log
+    reserved 2;             // Was notLeader during development; never released
+    uint64 leaderEpoch = 3; // Largest epoch in the responder's log at most the one requested; 0 if it has none (endOffset is then the offset before its first epoch, or its log end if it has no epochs), or from earlier versions
 }
 
 message PropagatedRequest {
@@ -234,6 +277,7 @@ message PropagatedRequest {
     JoinConsumerGroupOp              joinConsumerGroupOp              = 10;
     LeaveConsumerGroupOp             leaveConsumerGroupOp             = 11;
     ReportConsumerGroupCoordinatorOp reportConsumerGroupCoordinatorOp = 12;
+    ChangeLeaderOp                   changeLeaderOp                   = 13; // Hand off partition leadership (expectedLeader is the requester)
 }
 
 message Error {
@@ -272,13 +316,17 @@ message ServerInfoResponse {
 }
 
 message PartitionStatusRequest {
-    string stream    = 1;
-    int32  partition = 2;
+    string stream      = 1;
+    int32  partition   = 2;
+    uint64 leaderEpoch = 3; // If set, also report the end of this leader epoch in the responder's log
 }
 
 message PartitionStatusResponse {
-    bool exists   = 1;
-    bool isLeader = 2;
+    bool   exists      = 1;
+    bool   isLeader    = 2;
+    bool   hasEpochEnd = 3; // epoch and epochEnd are set (earlier versions don't)
+    uint64 epoch       = 4; // Largest leader epoch in the responder's log at most the requested one
+    int64  epochEnd    = 5; // Last offset of that epoch in the responder's log
 }
 
 message PartitionNotification {
@@ -291,4 +339,18 @@ message Cursor {
     int32  partition = 2;
     string cursorId  = 3;
     int64  offset    = 4;
+}
+
+// PublishedMessage is a message published to a stream partition, sent over
+// NATS from the server that received it to the partition's leader.
+message PublishedMessage {
+    bytes              key            = 1;
+    bytes              value          = 2;
+    string             stream         = 3;
+    int32              partition      = 4;
+    map<string, bytes> headers        = 5;
+    string             ackInbox       = 6; // NATS subject the leader sends the ack to
+    string             correlationId  = 7; // Client value to correlate the ack
+    int32              ackPolicy      = 8; // Client API AckPolicy value
+    int64              expectedOffset = 9; // Optimistic concurrency control; -1 for none
 }

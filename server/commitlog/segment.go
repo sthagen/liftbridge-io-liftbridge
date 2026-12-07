@@ -33,7 +33,8 @@ var (
 	ErrSegmentExists = errors.New("segment already exists")
 
 	// ErrSegmentReplaced is returned when attempting to read from a segment
-	// that has been replaced due to log compaction. When this error is
+	// that has been replaced or removed (compaction, retention, truncation).
+	// When this error is
 	// encountered, operations should be retried in order to run against the
 	// new segment.
 	ErrSegmentReplaced = errors.New("segment was replaced")
@@ -68,8 +69,18 @@ type segment struct {
 	waiters        map[interface{}]chan struct{}
 	sealed         bool
 	closed         bool
+	dirty          bool // Written since its log was last synced
 	replaced       bool
 	deleted        bool // marked for deletion, excluded from read path
+	// uncleanIndex records whether the index was found preallocated past its
+	// entries when opened, i.e. the segment wasn't closed or sealed cleanly
+	// (Close and Seal shrink the index; a live index always has room to
+	// grow). Recorded before any index rebuild, which creates a preallocated
+	// index.
+	uncleanIndex bool
+	// indexRebuilt records that setupIndex rebuilt a corrupt index from the
+	// log when the segment was opened.
+	indexRebuilt bool
 
 	sync.RWMutex
 }
@@ -88,6 +99,7 @@ func newSegment(path string, baseOffset, maxBytes int64, isNew bool, suffix stri
 	if isNew && exists(s.logPath()) {
 		return nil, ErrSegmentExists
 	}
+	fsOp("create", s.logPath())
 	log, err := os.OpenFile(s.logPath(), os.O_RDWR|os.O_CREATE|os.O_APPEND, 0644)
 	if err != nil {
 		return nil, errors.Wrap(err, "open file failed")
@@ -119,9 +131,11 @@ func (s *segment) setupIndex() (err error) {
 		return err
 	}
 	lastEntry, err := s.Index.InitializePosition()
+	s.uncleanIndex = s.Index.size > s.Index.position
 	if err != nil {
 		if err == errIndexCorrupt {
 			// Index is corrupt, attempt to rebuild from log file
+			s.indexRebuilt = true
 			if rebuildErr := s.rebuildIndex(); rebuildErr != nil {
 				return errors.Wrap(rebuildErr, "failed to rebuild corrupt index")
 			}
@@ -149,8 +163,10 @@ func (s *segment) setupIndex() (err error) {
 	return nil
 }
 
-// rebuildIndex rebuilds the index by scanning the log file.
-// This is called when a corrupt index is detected.
+// rebuildIndex rebuilds the index by scanning the log file, indexing valid
+// message sets up to the first invalid one (see scanValid). This is called
+// when a corrupt index is detected. When a log is opened, recover then
+// reconciles any data past the rebuilt index.
 func (s *segment) rebuildIndex() error {
 	// Close and remove the corrupt index
 	if s.Index != nil {
@@ -160,7 +176,8 @@ func (s *segment) rebuildIndex() error {
 		return errors.Wrap(err, "failed to remove corrupt index file")
 	}
 
-	// Create a fresh index
+	// Create a fresh index. newIndex sets the position to the preallocated
+	// file size; entries are written from the start.
 	var err error
 	s.Index, err = newIndex(options{
 		path:       s.indexPath(),
@@ -169,71 +186,15 @@ func (s *segment) rebuildIndex() error {
 	if err != nil {
 		return errors.Wrap(err, "failed to create new index")
 	}
-
-	// Reset index position to 0 so we write from the beginning.
-	// newIndex() sets position = file size (10MB pre-allocated), but we need
-	// to write from the start. We can't call InitializePosition() here because
-	// it would fail on ReadAt due to position bounds checking. After we rebuild
-	// the entries, setupIndex will call InitializePosition() to finalize.
 	s.Index.mu.Lock()
 	s.Index.position = 0
 	s.Index.mu.Unlock()
 
-	// If log file is empty, we're done
-	if s.position == 0 {
-		return nil
-	}
-
-	// Scan the log file and rebuild index entries
-	var pos int64
-	headerBuf := make([]byte, msgSetHeaderLen)
-
-	for pos < s.position {
-		// Read message set header
-		n, err := s.log.ReadAt(headerBuf, pos)
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return errors.Wrap(err, "failed to read log during index rebuild")
+	entries, _ := s.scanValid(0, s.position, scanRules{prevOffset: s.BaseOffset - 1}, nil)
+	if len(entries) > 0 {
+		if err := s.Index.writeEntries(entries); err != nil {
+			return errors.Wrap(err, "failed to write index entries during rebuild")
 		}
-		if n < msgSetHeaderLen {
-			// Partial header, stop here
-			break
-		}
-
-		ms := messageSet(headerBuf)
-		offset := ms.Offset()
-		timestamp := ms.Timestamp()
-		leaderEpoch := ms.LeaderEpoch()
-		size := ms.Size()
-
-		// Validate the entry looks reasonable
-		if size < 0 || size > 100*1024*1024 { // Max 100MB message
-			// Invalid size, stop here
-			break
-		}
-
-		// Check we have enough data for the full message
-		if pos+msgSetHeaderLen+int64(size) > s.position {
-			// Incomplete message, stop here
-			break
-		}
-
-		// Create index entry
-		e := &entry{
-			Offset:      offset,
-			Timestamp:   timestamp,
-			LeaderEpoch: leaderEpoch,
-			Position:    pos,
-			Size:        size + msgSetHeaderLen,
-		}
-
-		if err := s.Index.writeEntries([]*entry{e}); err != nil {
-			return errors.Wrap(err, "failed to write index entry during rebuild")
-		}
-
-		pos += msgSetHeaderLen + int64(size)
 	}
 
 	// After rebuilding, set position to file size so InitializePosition() can
@@ -346,6 +307,7 @@ func (s *segment) write(p []byte, entries []*entry) (n int, err error) {
 		return 0, ErrSegmentClosed
 	}
 	n, err = s.writer.Write(p)
+	s.dirty = true
 	if err != nil {
 		return n, errors.Wrap(err, "log write failed")
 	}
@@ -434,8 +396,22 @@ func (s *segment) Close() error {
 }
 
 func (s *segment) close() error {
+	return s.closeSync(true)
+}
+
+// closeSync closes the segment, syncing its log first if sync is set and it
+// was written since it was last synced (not for data about to be deleted).
+func (s *segment) closeSync(sync bool) error {
 	if s.closed {
 		return nil
+	}
+	// The log before the index: a cleanly closed index vouches for the log
+	// (see recover), so it must not reach the disk first.
+	if sync && s.dirty {
+		if err := syncFile(s.log); err != nil {
+			return err
+		}
+		s.dirty = false
 	}
 	if err := s.log.Close(); err != nil {
 		return err
@@ -445,6 +421,40 @@ func (s *segment) close() error {
 	}
 	s.closed = true
 	s.seal()
+	return nil
+}
+
+// Sync makes the segment's data durable: its log, then its index (the index
+// vouches for the log, see recover). It returns ErrSegmentClosed if the
+// segment was closed (closing syncs it).
+func (s *segment) Sync() error {
+	if err := s.SyncLog(); err != nil {
+		return err
+	}
+	return s.Index.Sync()
+}
+
+// SyncLog makes the segment's log durable, without holding the segment's lock
+// during the sync (appends and reads go on). It returns ErrSegmentClosed if
+// the segment was closed (closing syncs it).
+func (s *segment) SyncLog() error {
+	s.Lock()
+	if s.closed {
+		s.Unlock()
+		return ErrSegmentClosed
+	}
+	log := s.log
+	s.dirty = false // Writes from here on make it dirty again
+	s.Unlock()
+	if err := syncFile(log); err != nil {
+		s.RLock()
+		closed := s.closed
+		s.RUnlock()
+		if closed && errors.Is(err, os.ErrClosed) {
+			return ErrSegmentClosed // Closed meanwhile (closing syncs it)
+		}
+		return err
+	}
 	return nil
 }
 
@@ -464,17 +474,24 @@ func (s *segment) Replace(old *segment) error {
 	defer s.Unlock()
 	old.Lock()
 	defer old.Unlock()
-	if err := old.close(); err != nil {
+	if err := old.closeSync(false); err != nil { // Its data is being replaced
 		return err
 	}
 	if err := s.close(); err != nil {
 		return err
 	}
+	fsOp("rename", s.logPath())
 	if err := os.Rename(s.logPath(), old.logPath()); err != nil {
 		return err
 	}
+	fsOp("rename", s.indexPath())
 	if err := os.Rename(s.indexPath(), old.indexPath()); err != nil {
 		return err
+	}
+	// Make the renames durable: until then the old files may come back.
+	// The files are already replaced: a failure can't be undone or retried.
+	if err := syncDir(s.path); err != nil {
+		panic(errors.Wrap(err, "failed to make segment replacement durable"))
 	}
 	s.suffix = ""
 	log, err := os.OpenFile(s.logPath(), os.O_RDWR|os.O_CREATE|os.O_APPEND, 0644)
@@ -545,12 +562,17 @@ func (s *segment) findEntryByTimestamp(timestamp int64) (*entry, error) {
 
 // Delete closes the segment and then deletes its log and index files.
 func (s *segment) Delete() error {
-	if err := s.Close(); err != nil {
+	// Its data is about to be removed: don't sync it.
+	s.Lock()
+	err := s.closeSync(false)
+	s.Unlock()
+	if err != nil {
 		return err
 	}
 	s.Lock()
 	defer s.Unlock()
 	if exists(s.log.Name()) {
+		fsOp("unlink", s.log.Name())
 		if err := os.Remove(s.log.Name()); err != nil {
 			return err
 		}
@@ -563,9 +585,8 @@ func (s *segment) Delete() error {
 	return nil
 }
 
-// MarkDeleted marks the segment as deleted, removing it from the read path.
-// This should be called before actually deleting files to ensure readers
-// don't see the segment while deletion is in progress.
+// MarkDeleted marks the segment as deleted (see markDeleted, which also makes
+// readers holding it look the log's segments up again).
 func (s *segment) MarkDeleted() {
 	s.Lock()
 	defer s.Unlock()

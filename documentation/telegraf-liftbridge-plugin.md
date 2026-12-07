@@ -2,6 +2,14 @@
 
 This document outlines a proposed contribution to extend Telegraf's existing NATS consumer input plugin with optional Liftbridge support.
 
+> **Note:** This proposal predates API v3 and is kept for reference only.
+> Liftbridge no longer exposes NATS: it runs inside every node and only
+> Liftbridge nodes connect to it (see [Clustering](./embedded_nats.md)), and
+> streams have no NATS subject. The raw-NATS parts below don't apply, and the
+> code uses go-liftbridge v2 (`msg.Subject()` no longer exists). A Telegraf
+> input for Liftbridge would use the gRPC API through the Go client
+> (`github.com/liftbridge-io/liftbridge/client/v3`).
+
 ## Background
 
 Liftbridge uses NATS as its underlying transport layer. When messages are published to a Liftbridge stream, they flow through NATS subjects. The current Telegraf NATS consumer plugin can subscribe to these subjects and receive messages in real-time, but it cannot:

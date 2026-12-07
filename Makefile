@@ -23,7 +23,6 @@ kind-down:
 
 .PHONY: kind-apply
 kind-apply:
-	KUBECONFIG=$(KIND_KUBECONFIG) kubectl apply -R -f k8s/dev/nats-operator.yaml
 	KUBECONFIG=$(KIND_KUBECONFIG) skaffold dev -p dev
 
 .PHONY: kind-export
@@ -32,7 +31,26 @@ kind-export:
 
 build: liftbridge
 liftbridge:
-	GO111MODULE=on CGO_ENABLED=0 go build -mod=readonly -o liftbridge
+	CGO_ENABLED=0 go build -mod=readonly -o liftbridge
+
+# Installs the liftbridge binary into $(go env GOPATH)/bin (or GOBIN). Use this
+# instead of `go install github.com/liftbridge-io/liftbridge@...`, which Go
+# refuses because go.mod points the client module at ./client.
+.PHONY: install
+install:
+	CGO_ENABLED=0 go install -mod=readonly .
+
+# The Go client and generated API code are a separate module (client/): test
+# it on its own. Its tests bind localhost:9292; don't run them alongside the
+# server tests.
+.PHONY: test-client
+test-client:
+	cd client && go test -race ./...
+
+# Regenerates the Go (client/api) and Python (api/py) code from api/api.proto.
+.PHONY: api
+api:
+	$(MAKE) -C api all
 
 build-dev: liftbridge-dev
 liftbridge-dev:
@@ -42,20 +60,5 @@ liftbridge-dev:
 clean:
 	rm -f liftbridge
 	rm -f liftbridge-dev
-
-.PHONY: website-deploy
-website-deploy: website/build
-	gcloud app deploy $(WEBSITE_DEPLOY_FLAGS) website/app.yaml
-
-website/build:
-	yarn --cwd website run build
-
-.PHONY: website-clean
-website-clean:
-	rm -rf website/build
-
-.PHONY: website-up
-website-up:
-	yarn --cwd website start
 
 

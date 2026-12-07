@@ -6,11 +6,10 @@ import (
 	"testing"
 	"time"
 
-	natsdTest "github.com/nats-io/nats-server/v2/test"
 	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/require"
 
-	lift "github.com/liftbridge-io/go-liftbridge/v2"
+	lift "github.com/liftbridge-io/liftbridge/client/v3"
 	proto "github.com/liftbridge-io/liftbridge/server/protocol"
 )
 
@@ -86,13 +85,8 @@ func stopFollowing(t *testing.T, p *partition) {
 func TestPartitionLeaderFailover(t *testing.T) {
 	defer cleanupStorage(t)
 
-	// Use an external NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
-
 	// Configure first server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1Config.Clustering.ReplicaMaxLeaderTimeout = time.Second
 	s1Config.Clustering.ReplicaMaxIdleWait = 500 * time.Millisecond
 	s1Config.Clustering.ReplicaFetchTimeout = 500 * time.Millisecond
@@ -101,7 +95,6 @@ func TestPartitionLeaderFailover(t *testing.T) {
 
 	// Configure second server.
 	s2Config := getTestConfig("b", false, 5051)
-	s2Config.EmbeddedNATS = false
 	s2Config.Clustering.ReplicaMaxLeaderTimeout = time.Second
 	s2Config.Clustering.ReplicaMaxIdleWait = 500 * time.Millisecond
 	s2Config.Clustering.ReplicaFetchTimeout = 500 * time.Millisecond
@@ -110,7 +103,6 @@ func TestPartitionLeaderFailover(t *testing.T) {
 
 	// Configure third server.
 	s3Config := getTestConfig("c", false, 5052)
-	s3Config.EmbeddedNATS = false
 	s3Config.Clustering.ReplicaMaxLeaderTimeout = time.Second
 	s3Config.Clustering.ReplicaMaxIdleWait = 500 * time.Millisecond
 	s3Config.Clustering.ReplicaFetchTimeout = 500 * time.Millisecond
@@ -124,10 +116,9 @@ func TestPartitionLeaderFailover(t *testing.T) {
 	defer client.Close()
 
 	name := "foo"
-	subject := "foo"
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err = client.CreateStream(ctx, subject, name, lift.ReplicationFactor(3), lift.Partitions(2))
+	err = client.CreateStream(ctx, name, lift.ReplicationFactor(3), lift.Partitions(2))
 	require.NoError(t, err)
 
 	waitForPartition(t, 10*time.Second, name, 1, servers...)
@@ -237,13 +228,8 @@ func TestPartitionLeaderFailover(t *testing.T) {
 func TestCommitOnISRShrink(t *testing.T) {
 	defer cleanupStorage(t)
 
-	// Use an external NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
-
 	// Configure first server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1Config.Clustering.ReplicaMaxLagTime = time.Second
 	s1Config.Clustering.ReplicaFetchTimeout = 100 * time.Millisecond
 	s1 := runServerWithConfig(t, s1Config)
@@ -251,7 +237,6 @@ func TestCommitOnISRShrink(t *testing.T) {
 
 	// Configure second server.
 	s2Config := getTestConfig("b", false, 5051)
-	s2Config.EmbeddedNATS = false
 	s2Config.Clustering.ReplicaMaxLagTime = time.Second
 	s2Config.Clustering.ReplicaFetchTimeout = 100 * time.Millisecond
 	s2 := runServerWithConfig(t, s2Config)
@@ -263,7 +248,6 @@ func TestCommitOnISRShrink(t *testing.T) {
 
 	// Configure third server.
 	s3Config := getTestConfig("c", false, 5052)
-	s3Config.EmbeddedNATS = false
 	s3Config.Clustering.ReplicaMaxLagTime = time.Second
 	s3Config.Clustering.ReplicaFetchTimeout = 100 * time.Millisecond
 	s3 := runServerWithConfig(t, s3Config)
@@ -271,7 +255,6 @@ func TestCommitOnISRShrink(t *testing.T) {
 
 	// Configure forth server.
 	s4Config := getTestConfig("d", false, 5053)
-	s4Config.EmbeddedNATS = false
 	s4Config.Clustering.ReplicaMaxLagTime = time.Second
 	s4Config.Clustering.ReplicaFetchTimeout = 100 * time.Millisecond
 	s4 := runServerWithConfig(t, s4Config)
@@ -282,10 +265,9 @@ func TestCommitOnISRShrink(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err = client.CreateStream(ctx, subject, name, lift.ReplicationFactor(3))
+	err = client.CreateStream(ctx, name, lift.ReplicationFactor(3))
 	require.NoError(t, err)
 
 	// Kill a stream follower.
@@ -331,13 +313,8 @@ func TestCommitOnISRShrink(t *testing.T) {
 func TestAckPolicyLeader(t *testing.T) {
 	defer cleanupStorage(t)
 
-	// Use an external NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
-
 	// Configure first server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
 
@@ -366,10 +343,9 @@ func TestAckPolicyLeader(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err = client.CreateStream(ctx, subject, name, lift.ReplicationFactor(3))
+	err = client.CreateStream(ctx, name, lift.ReplicationFactor(3))
 	require.NoError(t, err)
 
 	// Kill a stream follower.
@@ -402,13 +378,8 @@ func TestAckPolicyLeader(t *testing.T) {
 func TestCommitOnRestart(t *testing.T) {
 	defer cleanupStorage(t)
 
-	// Use an external NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
-
 	// Configure first server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1Config.Clustering.MinISR = 2
 	s1 := runServerWithConfig(t, s1Config)
 	defer s1.Stop()
@@ -427,10 +398,9 @@ func TestCommitOnRestart(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err = client.CreateStream(ctx, subject, name, lift.ReplicationFactor(2))
+	err = client.CreateStream(ctx, name, lift.ReplicationFactor(2))
 	require.NoError(t, err)
 
 	// Wait until the stream is created
@@ -578,10 +548,9 @@ func TestTruncateFastLeaderElection(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err = client.CreateStream(ctx, subject, name, lift.ReplicationFactor(3))
+	err = client.CreateStream(ctx, name, lift.ReplicationFactor(3))
 	require.NoError(t, err)
 
 	// Wait until the stream is created
@@ -676,13 +645,8 @@ func TestTruncateFastLeaderElection(t *testing.T) {
 func TestTruncatePreventReplicaDivergence(t *testing.T) {
 	defer cleanupStorage(t)
 
-	// Use an external NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
-
 	// Configure first server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1Config.Clustering.MinISR = 1
 	s1Config.Clustering.ReplicaMaxLeaderTimeout = time.Second
 	s1Config.Clustering.ReplicaMaxIdleWait = 500 * time.Millisecond
@@ -716,10 +680,9 @@ func TestTruncatePreventReplicaDivergence(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err = client.CreateStream(ctx, subject, name, lift.ReplicationFactor(3))
+	err = client.CreateStream(ctx, name, lift.ReplicationFactor(3))
 	require.NoError(t, err)
 
 	// Wait until the stream is created.
@@ -887,21 +850,15 @@ func TestReplicatorNotifyNewData(t *testing.T) {
 	s2 := runServerWithConfig(t, s2Config)
 	defer s2.Stop()
 
-	// Create NATS connection.
-	nc, err := nats.GetDefaultOptions().Connect()
-	require.NoError(t, err)
-	defer nc.Close()
-
 	client, err := lift.Connect([]string{"localhost:5050", "localhost:5051"})
 	require.NoError(t, err)
 	defer client.Close()
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err = client.CreateStream(ctx, subject, name, lift.ReplicationFactor(2))
+	err = client.CreateStream(ctx, name, lift.ReplicationFactor(2))
 	require.NoError(t, err)
 
 	// Get partition leader.
@@ -913,9 +870,18 @@ func TestReplicatorNotifyNewData(t *testing.T) {
 		follower = s1
 	}
 
-	// At this point, the follower is caught up with the leader since there
-	// aren't any messages. Set up a NATS subscription to intercept
-	// notifications.
+	// Intercept notifications on the leader's own NATS server, where they're
+	// published, so the subscription is in effect immediately (over routes,
+	// interest reaches other servers asynchronously).
+	nc, err := testNATSConn(leader)
+	require.NoError(t, err)
+	defer nc.Close()
+
+	// Wait until the leader has seen the follower caught up (it registers a
+	// data waiter for it then). The follower first truncates its log against
+	// the leader, retrying while the new leader subscribes, so it may not
+	// have fetched yet. Set up a NATS subscription to intercept notifications.
+	waitForReplicaCaughtUp(t, 5*time.Second, leader, name, 0, follower.config.Clustering.ServerID)
 	var (
 		notifications = make(chan *proto.PartitionNotification, 1)
 		inbox         = follower.getPartitionNotificationInbox(
@@ -924,7 +890,10 @@ func TestReplicatorNotifyNewData(t *testing.T) {
 	_, err = nc.Subscribe(inbox, func(msg *nats.Msg) {
 		req, err := proto.UnmarshalPartitionNotification(msg.Data)
 		require.NoError(t, err)
-		notifications <- req
+		select { // HW wake-ups may arrive too
+		case notifications <- req:
+		default:
+		}
 	})
 	require.NoError(t, err)
 	require.NoError(t, nc.Flush())
@@ -950,13 +919,8 @@ func TestReplicatorNotifyNewData(t *testing.T) {
 func TestShrinkExpandISR(t *testing.T) {
 	defer cleanupStorage(t)
 
-	// Use an external NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
-
 	// Configure first server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1Config.Clustering.ReplicaMaxLagTime = time.Second
 	s1Config.Clustering.ReplicaMaxIdleWait = 2 * time.Millisecond
 	s1 := runServerWithConfig(t, s1Config)
@@ -976,11 +940,6 @@ func TestShrinkExpandISR(t *testing.T) {
 	s3 := runServerWithConfig(t, s3Config)
 	defer s3.Stop()
 
-	// Create NATS connection.
-	nc, err := nats.GetDefaultOptions().Connect()
-	require.NoError(t, err)
-	defer nc.Close()
-
 	getMetadataLeader(t, 10*time.Second, s1, s2, s3)
 
 	client, err := lift.Connect([]string{"localhost:5050"})
@@ -989,8 +948,7 @@ func TestShrinkExpandISR(t *testing.T) {
 
 	// Create stream.
 	name := "foo"
-	subject := "foo"
-	err = client.CreateStream(context.Background(), subject, name,
+	err = client.CreateStream(context.Background(), name,
 		lift.ReplicationFactor(3))
 	require.NoError(t, err)
 
@@ -1024,4 +982,46 @@ func TestShrinkExpandISR(t *testing.T) {
 
 	// Wait for ISR to expand to 3.
 	waitForISR(t, 10*time.Second, name, 0, 3, servers...)
+}
+
+// waitForReplicaCaughtUp waits until the leader's replicator for the given
+// replica has seen it caught up with the leader's log, i.e. it registered a
+// waiter to notify the replica of new data.
+func waitForReplicaCaughtUp(t *testing.T, timeout time.Duration, leader *Server,
+	stream string, partitionID int32, replica string) {
+
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		partition := leader.metadata.GetPartition(stream, partitionID)
+		if partition != nil {
+			partition.mu.RLock()
+			r := partition.replicators[replica]
+			partition.mu.RUnlock()
+			if r != nil {
+				r.mu.RLock()
+				caughtUp := r.waiter != nil
+				r.mu.RUnlock()
+				if caughtUp {
+					return
+				}
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	stackFatalf(t, "Replica %s for partition %d of stream %s did not catch up", replica, partitionID, stream)
+}
+
+// truncateToHW truncates the log up to the latest high watermark (test helper;
+// replication reconciles through leader epochs, see reconcileWithLeader).
+func (p *partition) truncateToHW() error {
+	var (
+		newestOffset = p.log.NewestOffset()
+		hw           = p.log.HighWatermark()
+	)
+	if newestOffset == hw {
+		return nil
+	}
+	p.srv.logger.Debugf("Truncating log for partition %s to HW %d", p, hw)
+	// Add 1 because we don't want to truncate the HW itself.
+	return p.log.Truncate(hw + 1)
 }

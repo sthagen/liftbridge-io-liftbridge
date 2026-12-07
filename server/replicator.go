@@ -11,6 +11,9 @@ import (
 
 	"github.com/liftbridge-io/liftbridge/server/commitlog"
 	proto "github.com/liftbridge-io/liftbridge/server/protocol"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"strings"
 )
 
 // replicationOverhead is the non-data size overhead of replication messages: 8
@@ -40,9 +43,14 @@ type replicator struct {
 	mu           sync.RWMutex
 	leader       string
 	epoch        uint64
-	headersBuf   [28]byte // scratch buffer for reading message headers
+	headersBuf   [28]byte                                // scratch buffer for reading message headers
+	fetched      bool                                    // The replica sent a request in this leader term since it last left the ISR (lastSeen starts at the term's start, so this is what shows it's alive)
+	lastOffset   int64                                   // Latest offset the replica reported (assigned, not max'd: it bounds what the replica has)
+	proposeNow   chan struct{}                           // Re-propose a pending ISR addition without waiting for the next tick
+	expand       func(*proto.ExpandISROp) *status.Status // Proposes an ISR addition (replaced in tests)
 	writer       replicationProtocolWriter
-	waiter       <-chan struct{}
+	waiter       <-chan struct{} // Registered at a caught-up request, cleared once new data is written
+	sentHW       int64           // HW in the last response sent to the replica
 }
 
 func newReplicator(epoch uint64, replica string, p *partition) *replicator {
@@ -53,7 +61,48 @@ func newReplicator(epoch uint64, replica string, p *partition) *replicator {
 		requests:   make(chan replicationRequest, 1),
 		maxLagTime: p.srv.config.Clustering.ReplicaMaxLagTime,
 		leader:     p.srv.config.Clustering.ServerID,
+		proposeNow: make(chan struct{}, 1),
+		expand: func(req *proto.ExpandISROp) *status.Status {
+			return p.srv.metadata.ExpandISR(context.Background(), req)
+		},
+		sentHW: -1,
 	}
+}
+
+// hwAdvanced is called by the commit loop on each round with the HW. It
+// reports whether the replica must be woken to learn it: it's idle (caught up
+// at its last request, so it would otherwise only fetch after its idle wait)
+// and its last response had a lower HW. Caught-up requests are answered right
+// away, usually before the commit loop advanced the HW for the offset they
+// reported, so without this the replica (and reads from it) lag behind the
+// leader's HW for up to its idle wait.
+//
+// No wake-up is lost: caughtUp registers the waiter before the response reads
+// the HW, and the commit loop sets the HW before calling this, so either this
+// sees the waiter and a lower sentHW, or the response carries the new HW.
+func (r *replicator) hwAdvanced(hw int64) bool {
+	r.mu.RLock()
+	idleBehind := r.waiter != nil && r.sentHW < hw
+	r.mu.RUnlock()
+	if !idleBehind {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.waiter == nil || r.sentHW >= hw {
+		return false
+	}
+	// Don't wake it again for this HW (best effort, as for new data: a
+	// dropped notification falls back to the idle wait).
+	r.sentHW = hw
+	return true
+}
+
+// setSentHW records the HW of a response sent to the replica.
+func (r *replicator) setSentHW(hw int64) {
+	r.mu.Lock()
+	r.sentHW = hw
+	r.mu.Unlock()
 }
 
 // start a long-running replication loop for the given leader epoch until the
@@ -82,11 +131,20 @@ func (r *replicator) start(stop <-chan struct{}) {
 		case req = <-r.requests:
 		}
 
+		// A follower can't have more than this leader's log: an offset past
+		// its end means the follower hasn't reconciled with this leader (its
+		// log diverges). Don't count it.
+		if req.Offset > r.partition.log.NewestOffset() {
+			req.Offset = -1
+		}
 		r.mu.Lock()
 		r.lastSeen = req.received
+		r.fetched = true
+		r.lastOffset = req.Offset
 		r.mu.Unlock()
 
-		// Update the ISR replica's latest offset for the partition. This is
+		// Update the ISR replica's latest offset for the partition (or, if
+		// its addition to the ISR is pending, wake the commit loop). This is
 		// used by the leader to know when to commit messages.
 		r.partition.updateISRLatestOffset(r.replica, req.Offset)
 
@@ -155,6 +213,13 @@ func (r *replicator) tick(stop <-chan struct{}) {
 		case <-stop:
 			return
 		case <-timer.C:
+		case <-r.proposeNow:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 		}
 		r.mu.RLock()
 		var (
@@ -172,11 +237,8 @@ func (r *replicator) tick(stop <-chan struct{}) {
 				r.replica, r.partition, lastSeenElapsed, lastCaughtUpElapsed)
 
 			r.shrinkISR()
-		} else if !outOfSync && !r.partition.inISR(r.replica) {
-			// Add replica back into ISR.
-			r.partition.srv.logger.Infof("Replica %s for partition %s caught back up with leader, "+
-				"rejoining ISR", r.replica, r.partition)
-			r.expandISR()
+		} else if !r.partition.inISR(r.replica) {
+			r.proposeExpand(!outOfSync)
 		}
 
 		timer.Reset(computeTick(lastCaughtUpElapsed, r.maxLagTime))
@@ -202,18 +264,60 @@ func (r *replicator) shrinkISR() {
 
 // expandISR sends an ExpandISR request to the controller to add the replica to
 // the ISR.
-func (r *replicator) expandISR() {
-	req := &proto.ExpandISROp{
-		Stream:       r.partition.Stream,
-		Partition:    r.partition.Id,
-		ReplicaToAdd: r.replica,
-		Leader:       r.leader,
-		LeaderEpoch:  r.epoch,
+// proposeExpand proposes adding the replica back into the ISR if it caught up
+// (inSync), or again while its addition is pending, until it's added or can't
+// be anymore.
+func (r *replicator) proposeExpand(inSync bool) {
+	epoch, isNew, ok := r.partition.markPendingExpand(r, inSync)
+	if !ok {
+		return
 	}
-	if err := r.partition.srv.metadata.ExpandISR(context.Background(), req); err != nil {
-		r.partition.srv.logger.Errorf(
-			"Failed to add replica %s for partition %s to ISR: %v",
-			r.replica, r.partition, err.Err())
+	if isNew {
+		r.partition.srv.logger.Infof("Replica %s for partition %s caught back up with leader, "+
+			"rejoining ISR", r.replica, r.partition)
+	}
+	r.expandISR(epoch)
+}
+
+func (r *replicator) expandISR(expectedEpoch uint64) {
+	req := &proto.ExpandISROp{
+		Stream:        r.partition.Stream,
+		Partition:     r.partition.Id,
+		ReplicaToAdd:  r.replica,
+		Leader:        r.leader,
+		LeaderEpoch:   r.epoch,
+		ExpectedEpoch: expectedEpoch,
+	}
+	r.mu.RLock()
+	expand := r.expand
+	r.mu.RUnlock()
+	st := expand(req)
+	if st == nil {
+		return
+	}
+	if st.Code() == codes.FailedPrecondition {
+		// Expected while the local state catches up (already added, epoch
+		// moved): proposed again on the next tick while still pending.
+		r.partition.srv.logger.Debugf("Not adding replica %s for partition %s to ISR: %s",
+			r.replica, r.partition, st.Message())
+		if strings.Contains(st.Message(), "changed since the request") && r.partition.GetEpoch() == expectedEpoch {
+			// The metadata leader sees another epoch than this server, which
+			// applied the same log: the metadata diverged.
+			r.partition.srv.logger.Errorf("Partition %s epoch %d differs from the metadata leader's: %s",
+				r.partition, expectedEpoch, st.Message())
+		}
+		return
+	}
+	r.partition.srv.logger.Errorf("Failed to add replica %s for partition %s to ISR: %s",
+		r.replica, r.partition, st.Message())
+}
+
+// signalPropose asks the replicator's tick to re-propose a pending ISR
+// addition now.
+func (r *replicator) signalPropose() {
+	select {
+	case r.proposeNow <- struct{}{}:
+	default:
 	}
 }
 
@@ -254,6 +358,30 @@ func (r *replicator) replicate(
 		return err
 	}
 	return nil
+}
+
+// lastReport returns whether the replica fetched since it last left the ISR
+// (or since the term started) and the offset it last reported.
+func (r *replicator) lastReport() (bool, int64) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.fetched, r.lastOffset
+}
+
+// removedFromISR records that the replica left the ISR: it must fetch again
+// before it can rejoin.
+func (r *replicator) removedFromISR() {
+	r.mu.Lock()
+	r.fetched = false
+	r.mu.Unlock()
+}
+
+// fetchedRecently reports whether the replica sent a request in this leader
+// term within the given time.
+func (r *replicator) fetchedRecently(within time.Duration) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.fetched && time.Since(r.lastSeen) <= within
 }
 
 // caughtUp is called when the follower has caught up with the leader's log.
@@ -333,13 +461,15 @@ func (w *protocolWriter) Write(offset int64, headers, message []byte) error {
 
 func (w *protocolWriter) Flush(write func([]byte) error) error {
 	data := w.buf.Bytes()
-	// Replace the HW.
-	proto.Encoding.PutUint64(data[w.dataPos+8:], uint64(w.log.HighWatermark()))
+	// Replace the HW, and record exactly the value sent (see hwAdvanced).
+	hw := w.log.HighWatermark()
+	proto.Encoding.PutUint64(data[w.dataPos+8:], uint64(hw))
 
 	if err := write(data); err != nil {
 		w.Reset()
 		return err
 	}
+	w.replicator.setSentHW(hw)
 
 	w.Reset()
 	return nil

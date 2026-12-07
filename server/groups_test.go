@@ -7,9 +7,8 @@ import (
 	"testing"
 	"time"
 
-	lift "github.com/liftbridge-io/go-liftbridge/v2"
+	lift "github.com/liftbridge-io/liftbridge/client/v3"
 	proto "github.com/liftbridge-io/liftbridge/server/protocol"
-	natsdTest "github.com/nats-io/nats-server/v2/test"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -252,10 +251,10 @@ func TestConsumerGroupLifecycle(t *testing.T) {
 	defer client.Close()
 
 	// Create streams.
-	err = client.CreateStream(context.Background(), "foo", "foo", lift.Partitions(2))
+	err = client.CreateStream(context.Background(), "foo", lift.Partitions(2))
 	require.NoError(t, err)
 
-	err = client.CreateStream(context.Background(), "bar", "bar", lift.Partitions(2))
+	err = client.CreateStream(context.Background(), "bar", lift.Partitions(2))
 	require.NoError(t, err)
 
 	var (
@@ -468,7 +467,7 @@ func TestConsumerGroupAddMember(t *testing.T) {
 	require.Error(t, err)
 
 	// Create stream.
-	err = client.CreateStream(context.Background(), "foo", "foo")
+	err = client.CreateStream(context.Background(), "foo")
 	require.NoError(t, err)
 
 	// This should now succeed.
@@ -510,9 +509,9 @@ func TestConsumerGroupStreamDeleted(t *testing.T) {
 	)
 
 	// Create streams.
-	err = client.CreateStream(context.Background(), "foo", "foo")
+	err = client.CreateStream(context.Background(), "foo")
 	require.NoError(t, err)
-	err = client.CreateStream(context.Background(), "bar", "bar")
+	err = client.CreateStream(context.Background(), "bar")
 	require.NoError(t, err)
 
 	// Create consumer.
@@ -546,13 +545,8 @@ func TestConsumerGroupStreamDeleted(t *testing.T) {
 func TestConsumerGroupCoordinatorFailover(t *testing.T) {
 	defer cleanupStorage(t)
 
-	// Use an external NATS server.
-	ns := natsdTest.RunDefaultServer()
-	defer ns.Shutdown()
-
 	// Configure server.
 	s1Config := getTestConfig("a", true, 5050)
-	s1Config.EmbeddedNATS = false
 	s1Config.CursorsStream.Partitions = 1
 	s1Config.Groups.CoordinatorTimeout = 50 * time.Millisecond
 	s1 := runServerWithConfig(t, s1Config)
@@ -579,7 +573,7 @@ func TestConsumerGroupCoordinatorFailover(t *testing.T) {
 	defer client.Close()
 
 	// Create stream.
-	err = client.CreateStream(context.Background(), "foo", "foo")
+	err = client.CreateStream(context.Background(), "foo")
 	require.NoError(t, err)
 
 	var (

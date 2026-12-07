@@ -20,14 +20,17 @@ type Logger interface {
 	Info(...interface{})
 	Fatal(...interface{})
 	Silent(bool)
+	Quiet(bool)
 	Prefix(string)
 }
 
 type logger struct {
 	*log.Logger
-	oldOut io.Writer
-	prefix string
-	mu     sync.RWMutex
+	oldOut     io.Writer
+	prefix     string
+	quieted    bool
+	quietLevel log.Level // Level to restore when quieting ends
+	mu         sync.RWMutex
 }
 
 // NewLogger returns a new Logger instance backed by Logrus.
@@ -104,6 +107,26 @@ func (l *logger) Silent(enable bool) {
 	}
 }
 
+// Quiet enables and disables quiet mode, which drops debug and info output
+// (warnings and errors still get through). Ending it restores the previous
+// level. Repeated calls with the same value do nothing.
+func (l *logger) Quiet(enable bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if enable == l.quieted {
+		return
+	}
+	l.quieted = enable
+	if enable {
+		l.quietLevel = l.GetLevel()
+		if l.quietLevel > log.WarnLevel {
+			l.SetLevel(log.WarnLevel)
+		}
+		return
+	}
+	l.SetLevel(l.quietLevel)
+}
+
 // Prefix all log output with the given string. Pass an empty string to clear
 // any previously set prefix.
 func (l *logger) Prefix(prefix string) {
@@ -154,9 +177,11 @@ func (n *natsLogger) Warnf(format string, v ...interface{}) {
 	n.logger.Warnf("nats: "+format, v...)
 }
 
-// Fatalf logs a fatal error.
+// Fatalf logs an error. The embedded NATS server reports conditions such as a
+// route listener that can't bind through Fatalf; Liftbridge surfaces them as
+// startup errors (ReadyForConnections fails) instead of exiting the process.
 func (n *natsLogger) Fatalf(format string, v ...interface{}) {
-	n.logger.Fatalf("nats: "+format, v...)
+	n.logger.Errorf("nats: "+format, v...)
 }
 
 // Errorf logs an error.
@@ -174,8 +199,10 @@ func (n *natsLogger) Tracef(format string, v ...interface{}) {
 	n.logger.Debugf("nats: "+format, v...)
 }
 
-// noopNATSLogger implements the NATS server logger interface by performing a
-// no-op for each log statement with the exception of Fatalf.
+// noopNATSLogger implements the NATS server logger interface for when NATS
+// logging is off: it drops notices, debug and trace output, but always
+// forwards warnings and errors (route TLS, authentication or connection
+// failures would otherwise be invisible).
 type noopNATSLogger struct {
 	logger Logger
 }
@@ -185,19 +212,19 @@ func (n *noopNATSLogger) Noticef(format string, v ...interface{}) {
 	// No-op
 }
 
-// Warnf is a no-op.
+// Warnf logs a warning statement.
 func (n *noopNATSLogger) Warnf(format string, v ...interface{}) {
-	// No-op
+	n.logger.Warnf("nats: "+format, v...)
 }
 
-// Fatalf logs a fatal error.
+// Fatalf logs an error (see natsLogger.Fatalf).
 func (n *noopNATSLogger) Fatalf(format string, v ...interface{}) {
-	n.logger.Fatalf("nats: "+format, v...)
+	n.logger.Errorf("nats: "+format, v...)
 }
 
-// Errorf is a no-op.
+// Errorf logs an error.
 func (n *noopNATSLogger) Errorf(format string, v ...interface{}) {
-	// No-op
+	n.logger.Errorf("nats: "+format, v...)
 }
 
 // Debugf is a no-op.

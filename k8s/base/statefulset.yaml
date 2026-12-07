@@ -18,9 +18,16 @@ spec:
       containers:
         - name: liftbridge
           image: liftbridge
+          env:
+            # The replicas the cluster is created with. Never change it:
+            # scale with replicas only (see entrypoint.sh).
+            - name: INITIAL_REPLICAS
+              value: "3"
           ports:
             - name: grpc
               containerPort: 9292
+            - name: routes
+              containerPort: 9393
           readinessProbe:
             exec:
               command: ["/bin/grpc_health_probe", "-service=proto.API", "-addr=:9292"]

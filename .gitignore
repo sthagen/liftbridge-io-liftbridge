@@ -16,10 +16,6 @@
 # Ignore jetbrains goland/idea setting path
 .idea/
 
-# Ignore website node modules and build
-website/node_modules/
-website/build/
-website/deploy/build/
 
 dev/data
 
@@ -29,3 +25,7 @@ liftbridge
 # Modernization documentation (internal)
 MODERNIZATION.md
 RAFT_UPGRADE_PLAN.md
+bench/results/
+
+# Data written by docker/dev-cluster runs
+docker/dev-cluster/data/
